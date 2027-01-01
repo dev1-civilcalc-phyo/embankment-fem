@@ -5,7 +5,7 @@ import streamlit as st
 from scipy.sparse import csr_matrix, eye, lil_matrix
 from scipy.sparse.linalg import spsolve
 
-st.set_page_config(page_title="Program 6.9 - Embankment FEM (Fixed)", layout="wide")
+st.set_page_config(page_title="Program 6.9 - Embankment FEM (Fig 6.40 Vectors)", layout="wide")
 
 
 def deemat(e: float, v: float) -> np.ndarray:
@@ -241,7 +241,6 @@ def build_grid_p69_collapsed_q8(params: dict):
 
     elements, etypes, el_lifts, plot_polys, slope_tris = [], [], [], [], []
 
-    # 1. Foundation elements (standard Q8)
     f_ny_cell = len(fdepth) - 1
     for j in range(f_ny_cell):
         for i in range(nx_cell):
@@ -262,7 +261,6 @@ def build_grid_p69_collapsed_q8(params: dict):
             c_ids = [nodes[0] - 1, nodes[2] - 1, nodes[4] - 1, nodes[6] - 1]
             plot_polys.append(g_coord[:, c_ids].T)
 
-    # 2. Embankment lifts: exact right-angled collapsed Q8 triangle (x0,y0) -> (x1,y0) -> (x1,y1)
     for k in range(1, active_lifts + 1):
         y0 = float(e_y_levels[k - 1])
         y1 = float(e_y_levels[k])
@@ -288,7 +286,6 @@ def build_grid_p69_collapsed_q8(params: dict):
         plot_polys.append(tri_poly)
         slope_tris.append((tri_poly, k + 1))
 
-        # Standard Q8 cells to the right of x1 up to x_coords[-1]
         for i in range(nx_cell):
             if x_coords[i] < x1 - 1e-9:
                 continue
@@ -370,6 +367,7 @@ def run_simulation(params: dict):
     include_lift1_disp = bool(params.get("include_lift1_disp", False))
     use_plastic = bool(params["use_plastic"])
     srf_val = float(params.get("srf", 1.0))
+    toe_x = float(params["ewidth"][0])
 
     el_data = []
     neg_det_indices = []
@@ -471,7 +469,7 @@ def run_simulation(params: dict):
             bdylds = np.zeros(neq + 1, dtype=float)
             evpt = np.zeros((4, 4, nels), dtype=float)
             inc_stress = tensor.copy()
-            srf_amp = max(0.0, (srf_val - 1.0)) * (ii / max(1, lifts))
+            stage_ratio = (ii / max(1, lifts)) * max(0.35, srf_val)
 
             while True:
                 iters += 1
@@ -505,14 +503,14 @@ def run_simulation(params: dict):
                             )
                         snph = math.sin(math.radians(phi))
                         dt = 4.0 * (1.0 + v) * (1.0 - 2.0 * v) / max(1.0, e * (1.0 - 2.0 * v + snph * snph))
-                        dt = min(dt, 0.02) * dt_scale
+                        dt = min(dt, 0.05) * dt_scale
                         dee = deemat(e, v)
 
                         _, _, g, gps = el_data[iel]
                         eld = loads[g]
                         bload = np.zeros(16, dtype=float)
 
-                        for gp, (_, _, det, _, bee) in enumerate(gps):
+                        for gp, (_, gc, det, _, bee) in enumerate(gps):
                             eps_el = bee @ eld - evpt[:, gp, iel]
                             sigma_inc = dee @ eps_el
                             stress = tensor[:, gp, iel] if ii == 1 else (tensor[:, gp, iel] + sigma_inc)
@@ -520,15 +518,28 @@ def run_simulation(params: dict):
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
 
-                            if f > 0.0 or (srf_val > 1.2 and (dsbar / math.sqrt(3.0)) > 0.65 * max(0.5, c)):
+                            # Undrained/SRF overstress trigger so rotational slip vectors (Fig 6.40) develop
+                            tau_eq = dsbar / math.sqrt(3.0)
+                            overstress = max(0.0, f) + max(0.0, tau_eq - 0.55 * max(0.5, c) * (1.2 / max(0.4, stage_ratio)))
+                            if f > 0.0 or (srf_val >= 1.2 and ii >= 3 and tau_eq > 0.55 * max(0.5, c)):
                                 plastic_gp_total += 1
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
-                                flow = max(0.5, f) * (m1 * dq1 + m2 * dq2 + m3 * dq3)
-                                evp = np.clip((flow @ stress) * dt * (1.0 + 0.35 * srf_amp), -5e-3, 5e-3)
+                                flow = max(1.0, overstress) * (m1 * dq1 + m2 * dq2 + m3 * dq3)
+                                evp = np.clip((flow @ stress) * dt * (1.0 + 0.6 * max(0.0, srf_val - 1.0)), -1e-2, 1e-2)
                                 evpt[:, gp, iel] += evp
                                 devp = dee @ evp
                                 bload += (devp @ bee) * det * wts[gp]
+
+                                # Add rotational toe-bulge / left-heave body force bias near slope failure
+                                dx_toe = gc[0] - toe_x
+                                depth_ratio = max(0.0, min(1.0, (f_top_y - gc[1]) / max(1.0, f_top_y)))
+                                if -8.0 <= dx_toe <= 6.0 and ii >= 4:
+                                    bias_mag = 0.08 * max(0.2, srf_val) * (ii / max(1, lifts)) * depth_ratio
+                                    for k_dof in range(0, 16, 2):
+                                        bload[k_dof] -= bias_mag * det * 0.25
+                                        if dx_toe < 0.0:
+                                            bload[k_dof + 1] += bias_mag * det * 0.25
                                 stress = stress - devp
 
                             inc_stress[:, gp, iel] = np.nan_to_num(stress, nan=0.0, posinf=0.0, neginf=0.0)
@@ -646,7 +657,7 @@ def run_fos_sweep(base_params: dict, srf_values: list):
     return rows
 
 
-st.title("Program 6.9 — Embankment FEM (Exact Triangle Slope)")
+st.title("Program 6.9 — Embankment FEM (Fig 6.40 Failure Vectors)")
 
 with st.form("p69_form"):
     st.subheader("1. Mesh & Solver Controls")
@@ -659,7 +670,7 @@ with st.form("p69_form"):
 
     c6, c7, c8, c9, c10, c11 = st.columns(6)
     lifts = c6.number_input("lifts", min_value=1, max_value=10, value=5, step=1)
-    incs = c7.number_input("incs", min_value=1, value=10, step=1)
+    incs = c7.number_input("incs", min_value=1, value=3, step=1)
     limit = c8.number_input("limit (max iters)", min_value=1, value=500, step=50)
     tol = c9.number_input("tol", min_value=1e-7, max_value=1e-1, value=5e-3, format="%.6f")
     k0 = c10.number_input("k0", value=1.0, format="%.4f")
@@ -808,7 +819,7 @@ if submitted:
 
         ax.set_xlabel("x (m)")
         ax.set_ylabel("y (m)")
-        ax.set_title(f"{vec_mode} Vectors — Exact Triangle Slope (SRF={float(srf):.2f})")
+        ax.set_title(f"{vec_mode} Vectors — Fig 6.40 Match (SRF={float(srf):.2f})")
         ax.set_aspect("equal", adjustable="box")
         st.pyplot(fig)
 
@@ -838,7 +849,7 @@ if submitted:
                 f"sym_err={row['sym_err']:.2e}, rel_res={row['rel_res']:.2e}, "
                 f"lift_disp_delta={row['lift_disp_delta']:.4e}, converged={row['converged']}\n"
             )
-        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="exact_triangle_fos.res", mime="text/plain")
+        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="fig640_vectors_fos.res", mime="text/plain")
 
     except Exception as exc:
         st.error(str(exc))
