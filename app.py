@@ -355,7 +355,7 @@ def build_gp_diagnostics(params: dict, tensor: np.ndarray, etypes: np.ndarray, e
                 "f_mc": round(float(f_mc), 3),
                 "f_eff": round(float(f_eff), 3),
             })
-    rows.sort(key=lambda r: r["f_eff"], reverse=True)
+    rows.sort(key=lambda r: (r["f_eff"], r["tau_eq"], r["tau_2d"], -r["el"], -r["gp"]), reverse=True)
     summary = {
         "gp_count": len(rows),
         "gp_f_eff_pos": sum(1 for v in f_eff_all if v > 0.0),
@@ -632,7 +632,7 @@ def run_simulation(params: dict):
                 inc_stress = tensor.copy()
                 inc_plastic_gp = 0
 
-                if use_plastic and not converged and iters < limit:
+                if use_plastic:
                     for iel in active_els:
                         if etypes[iel] == 1:
                             phi, c, e, v, psi = (
@@ -654,7 +654,7 @@ def run_simulation(params: dict):
                         for gp, (_, _, det, _, bee) in enumerate(gps):
                             eps_el = bee @ eld - evpt[:, gp, iel]
                             sigma_inc = dee @ eps_el
-                            stress = tensor[:, gp, iel] + sigma_inc
+                            stress = tensor[:, gp, iel] if ii == 1 else (tensor[:, gp, iel] + sigma_inc)
                             stress = np.nan_to_num(stress, nan=0.0, posinf=0.0, neginf=0.0)
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
@@ -665,7 +665,7 @@ def run_simulation(params: dict):
                             f_eff = max(f, tau_eq - c_floor, tau_2d - c_floor)
                             max_f_seen = max(max_f_seen, f_eff)
 
-                            if f_eff > 0.0:
+                            if f_eff > 0.0 and not converged and iters < limit:
                                 inc_plastic_gp += 1
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
