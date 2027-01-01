@@ -403,7 +403,7 @@ def run_small_sanity_sweep(base_c: float = 14.0, gamma: float = 20.0, k0: float 
                 nf[i_idx, j_idx] = neq
 
     dee = deemat(1.0e5, 0.30)
-    pts, wts = gauss_quad_2x2()
+    pts, wts = gauss_2x2()
     k_mat = lil_matrix((neq, neq), dtype=float)
     loads = np.zeros(neq + 1, dtype=float)
 
@@ -450,7 +450,7 @@ def run_small_sanity_sweep(base_c: float = 14.0, gamma: float = 20.0, k0: float 
             for gp, (gc, _, bee) in enumerate(gps):
                 syy0 = -1.0 * max(0.0, 4.0 - gc[1]) * gamma
                 stress = np.array([k0 * syy0, syy0, 0.0, k0 * syy0]) + dee @ (bee @ eld)
-                _, dsbar = invar(stress)
+                _, dsbar, _ = invar(stress)
                 tau_eq = dsbar / math.sqrt(3.0)
                 tau_vals.append(tau_eq)
                 f_vals.append(tau_eq - c_eff)
@@ -654,7 +654,7 @@ def run_simulation(params: dict):
                         for gp, (_, _, det, _, bee) in enumerate(gps):
                             eps_el = bee @ eld - evpt[:, gp, iel]
                             sigma_inc = dee @ eps_el
-                            stress = tensor[:, gp, iel] if ii == 1 else (tensor[:, gp, iel] + sigma_inc)
+                            stress = tensor[:, gp, iel] + sigma_inc
                             stress = np.nan_to_num(stress, nan=0.0, posinf=0.0, neginf=0.0)
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
@@ -690,7 +690,7 @@ def run_simulation(params: dict):
                 if converged or iters >= limit:
                     if not converged and use_plastic:
                         converged_all = False
-                    if not use_plastic and ii != 1:
+                    if not use_plastic:
                         for iel in active_els:
                             e_val, v_val = (
                                 (params["e_f"], params["v_f"]) if etypes[iel] == 1 else (params["e_e"], params["v_e"])
@@ -700,7 +700,7 @@ def run_simulation(params: dict):
                             eld = loads[g]
                             for gp, (_, _, _, _, bee) in enumerate(gps):
                                 tensor[:, gp, iel] += dee @ (bee @ eld)
-                    elif use_plastic and ii != 1:
+                    else:
                         tensor[:, :, active_els] = inc_stress[:, :, active_els]
                     break
 
