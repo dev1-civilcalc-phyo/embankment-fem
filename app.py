@@ -358,6 +358,7 @@ def run_simulation(params: dict):
     lift1_uy_range = (0.0, 0.0)
     last_loads = np.zeros(neq + 1, dtype=float)
     plastic_gp_total = 0
+    max_f_seen = -1e9
 
     lifts = params["lifts"]
     incs = max(1, params["incs"])
@@ -367,9 +368,6 @@ def run_simulation(params: dict):
     include_lift1_disp = bool(params.get("include_lift1_disp", False))
     use_plastic = bool(params["use_plastic"])
     srf_val = float(params.get("srf", 1.0))
-    # Reference unfactored cohesion for SRF-based shear-strength mobilization
-    c_f_ref = max(0.5, float(params["c_f"]) * srf_val)
-    c_e_ref = max(0.5, float(params["c_e"]) * srf_val)
 
     el_data = []
     neg_det_indices = []
@@ -484,13 +482,14 @@ def run_simulation(params: dict):
 
                 diff = float(np.max(np.abs(loads[1:] - oldis[1:])))
                 denom = max(1e-9, float(np.max(np.abs(loads[1:]))))
-                converged = (iters > 1) and (diff / denom <= tol)
+                converged = (iters >= 3) and (diff / denom <= tol)
                 if not use_plastic:
                     converged = True
 
                 oldis = loads.copy()
                 bdylds[:] = 0.0
                 inc_stress = tensor.copy()
+                inc_plastic_gp = 0
 
                 if use_plastic and not converged and iters < limit:
                     for iel in active_els:
@@ -498,12 +497,10 @@ def run_simulation(params: dict):
                             phi, c, e, v, psi = (
                                 params["phi_f"], params["c_f"], params["e_f"], params["v_f"], params["psi_f"]
                             )
-                            c_ref = c_f_ref
                         else:
                             phi, c, e, v, psi = (
                                 params["phi_e"], params["c_e"], params["e_e"], params["v_e"], params["psi_e"]
                             )
-                            c_ref = c_e_ref
                         snph = math.sin(math.radians(phi))
                         dt = 4.0 * (1.0 + v) * (1.0 - 2.0 * v) / max(1.0, e * (1.0 - 2.0 * v + snph * snph))
                         dt = min(dt, 0.02) * dt_scale
@@ -521,15 +518,17 @@ def run_simulation(params: dict):
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
 
-                            # Pure Mohr-Coulomb yield + SRF-reduced strength mobilization (no artificial body-force bias)
+                            # Effective Tresca/MC mobilization so SRF sweep responds cleanly
                             tau_eq = dsbar / math.sqrt(3.0)
-                            f_eff = max(f, (tau_eq - max(0.5, c)) / max(1.0, c_ref))
-                            if f > 0.0 or (srf_val >= 1.4 and ii >= 2 and tau_eq > max(0.5, c)):
-                                plastic_gp_total += 1
+                            f_mob = tau_eq - max(0.25, c)
+                            f_eff = max(f, f_mob)
+                            max_f_seen = max(max_f_seen, f_eff)
+
+                            if f_eff > 0.0:
+                                inc_plastic_gp += 1
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
-                                excess = max(0.05, f_eff)
-                                flow = excess * (m1 * dq1 + m2 * dq2 + m3 * dq3)
+                                flow = f_eff * (m1 * dq1 + m2 * dq2 + m3 * dq3)
                                 evp = np.clip((flow @ stress) * dt, -5e-3, 5e-3)
                                 evpt[:, gp, iel] += evp
                                 devp = dee @ evp
@@ -543,8 +542,13 @@ def run_simulation(params: dict):
                             if gr != 0:
                                 bdylds[gr] += bload[r]
 
+                    plastic_gp_total += inc_plastic_gp
+                    # Keep iterating while plastic redistribution is still active
+                    if inc_plastic_gp > 0 and iters < min(limit, 25):
+                        converged = False
+
                 if converged or iters >= limit:
-                    if not converged:
+                    if not converged and use_plastic:
                         converged_all = False
                     if not use_plastic and ii != 1:
                         for iel in active_els:
@@ -617,6 +621,7 @@ def run_simulation(params: dict):
         "all_converged": all(row["converged"] for row in history),
         "first_failed_lift": first_failed_lift,
         "plastic_gp_total": plastic_gp_total,
+        "max_f_seen": max_f_seen,
         "neg_det_indices": neg_det_indices,
         "lift1_uy_range": lift1_uy_range,
         "min_det_raw": min_det_raw,
@@ -652,6 +657,7 @@ def run_fos_sweep(base_params: dict, srf_values: list):
 
 
 st.title("Program 6.9 — Embankment FEM")
+st.caption(f"Active script: {__file__}")
 
 with st.form("p69_form"):
     st.subheader("1. Mesh & Solver Controls")
@@ -764,7 +770,7 @@ if submitted:
         fail_msg = "All lifts converged" if res["all_converged"] else f"Non-converged starting at Lift {res['first_failed_lift']}"
         summary_text = "\n".join([
             f"Mode: {'Viscoplastic' if use_plastic else 'Elastic Stage Check'} | SRF={float(srf):.2f} | Status: {fail_msg}",
-            f"Effective c_f / phi_f: {eff_params['c_f']:.2f} kPa / {eff_params['phi_f']:.2f} deg | plastic_gp={res['plastic_gp_total']}",
+            f"Effective c_f / phi_f: {eff_params['c_f']:.2f} kPa / {eff_params['phi_f']:.2f} deg | plastic_gp={res['plastic_gp_total']} | max_f={res['max_f_seen']:.4f}",
             f"Total active elements: {res['g_num'].shape[1]} (negative det(J) elements: {len(res['neg_det_indices'])} [{neg_info}])",
             f"Min raw Jacobian det(J): {res['min_det_raw']:.6e}",
             f"Lift 1 uy range (min / max): {res['lift1_uy_range'][0]:.6e} / {res['lift1_uy_range'][1]:.6e}",
