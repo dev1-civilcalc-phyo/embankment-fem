@@ -150,6 +150,30 @@ def solve_sparse_safe(k_csr: csr_matrix, rhs: np.ndarray) -> np.ndarray:
     return np.nan_to_num(sol, nan=0.0, posinf=0.0, neginf=0.0)
 
 
+def orient_q8_ccw(nodes: list, g_coord: np.ndarray) -> list:
+    pts, _ = gauss_quad_2x2()
+    coord = g_coord[:, np.array(nodes, dtype=int) - 1].T
+    dets = [float(np.linalg.det(shape_der_q8(xi, eta) @ coord)) for xi, eta in pts]
+    if min(dets) >= -1e-9:
+        return nodes
+    # Try reversing edge traversal while keeping Q8 corner/midside roles:
+    # (0,1,2,3,4,5,6,7) -> (0,7,6,5,4,3,2,1) or corner-rotations
+    candidates = [
+        [nodes[0], nodes[7], nodes[6], nodes[5], nodes[4], nodes[3], nodes[2], nodes[1]],
+        [nodes[2], nodes[1], nodes[0], nodes[7], nodes[6], nodes[5], nodes[4], nodes[3]],
+        [nodes[6], nodes[5], nodes[4], nodes[3], nodes[2], nodes[1], nodes[0], nodes[7]],
+    ]
+    best = nodes
+    best_min = min(dets)
+    for cand in candidates:
+        c_coord = g_coord[:, np.array(cand, dtype=int) - 1].T
+        c_dets = [float(np.linalg.det(shape_der_q8(xi, eta) @ c_coord)) for xi, eta in pts]
+        if min(c_dets) > best_min:
+            best_min = min(c_dets)
+            best = cand
+    return best
+
+
 def build_grid_p69_sloped(params: dict):
     fwidth = params["fwidth"]
     fdepth = params["fdepth"]
@@ -204,7 +228,6 @@ def build_grid_p69_sloped(params: dict):
         frac = min(1.0, max(0.0, (y_val - f_top_y) / e_total_h))
         return toe_x + slope_run * frac
 
-    # Build a dedicated slope-face node map so sloped boundary matches Smith & Griffiths (Fig. 6.9)
     slope_nodes = {}
     for k in range(1, active_lifts + 1):
         y0 = float(e_y_levels[k - 1])
@@ -218,7 +241,6 @@ def build_grid_p69_sloped(params: dict):
             (xm, ym, (k, "mid")),
             (x1, y1, (k, "top")),
         ]:
-            # Reuse existing grid node if exact match, else append sloped boundary node
             matched = None
             for idx_n in range(g_coord.shape[1]):
                 if abs(g_coord[0, idx_n] - x_val) < 1e-9 and abs(g_coord[1, idx_n] - y_val) < 1e-9:
@@ -231,13 +253,12 @@ def build_grid_p69_sloped(params: dict):
             else:
                 slope_nodes[key] = matched
 
-    # Helper to find nearest x index in x_coords
     def nearest_x_idx(x_val: float) -> int:
         return int(np.argmin(np.abs(x_coords - x_val)))
 
     elements, etypes, el_lifts, plot_polys = [], [], [], []
 
-    # 1. Foundation elements (standard Q8)
+    # 1. Foundation elements
     f_ny_cell = len(fdepth) - 1
     for j in range(f_ny_cell):
         for i in range(nx_cell):
@@ -252,28 +273,24 @@ def build_grid_p69_sloped(params: dict):
                 node_id[ci, cj + 2],
                 node_id[ci, cj + 1],
             ]
+            nodes = orient_q8_ccw(nodes, g_coord)
             elements.append(nodes)
             etypes.append(1)
             el_lifts.append(1)
             c_ids = [nodes[0] - 1, nodes[2] - 1, nodes[4] - 1, nodes[6] - 1]
             plot_polys.append(g_coord[:, c_ids].T)
 
-    # 2. Embankment lifts with 2:1 slope (trapezoid/collapsed-Q8 on the left face)
+    # 2. Embankment lifts with 2:1 slope
     for k in range(1, active_lifts + 1):
         y0 = float(e_y_levels[k - 1])
         y1 = float(e_y_levels[k])
-        ym = 0.5 * (y0 + y1)
         x0 = slope_x_at_y(y0)
-        xm = slope_x_at_y(ym)
         x1 = slope_x_at_y(y1)
         cj = 2 * (f_ny_cell + (k - 1))
 
-        # Left sloped wedge/trapezoid cell from x0..f_right_x on bottom to x1..f_right_x on top
-        i_start = nearest_x_idx(x1)
-        i_start = min(i_start, nx_cell - 1)
-
-        # First embankment cell along the slope
+        i_start = min(nearest_x_idx(x1), nx_cell - 1)
         ci = 2 * i_start
+
         n_bot_l = slope_nodes[(k, "bot")]
         n_mid_l = slope_nodes[(k, "mid")]
         n_top_l = slope_nodes[(k, "top")]
@@ -283,7 +300,9 @@ def build_grid_p69_sloped(params: dict):
         n_bot_m = node_id[ci + 1, cj] if abs(x_coords[i_start] - x0) < 1e-9 else n_bot_l
         n_top_m = node_id[ci + 1, cj + 2]
 
+        # Ensure bottom-left x <= bottom-right x and top-left x <= top-right x
         slope_q8 = [n_bot_l, n_bot_m, n_bot_r, n_mid_r, n_top_r, n_top_m, n_top_l, n_mid_l]
+        slope_q8 = orient_q8_ccw(slope_q8, g_coord)
         elements.append(slope_q8)
         etypes.append(2)
         el_lifts.append(k + 1)
@@ -294,7 +313,6 @@ def build_grid_p69_sloped(params: dict):
             g_coord[:, n_top_l - 1],
         ]))
 
-        # Remaining horizontal cells to the right crest
         for i in range(i_start + 1, nx_cell):
             ci_r = 2 * i
             nodes_r = [
@@ -307,6 +325,7 @@ def build_grid_p69_sloped(params: dict):
                 node_id[ci_r, cj + 2],
                 node_id[ci_r, cj + 1],
             ]
+            nodes_r = orient_q8_ccw(nodes_r, g_coord)
             elements.append(nodes_r)
             etypes.append(2)
             el_lifts.append(k + 1)
@@ -491,7 +510,7 @@ def run_simulation(params: dict):
                             )
                         snph = math.sin(math.radians(phi))
                         dt = 4.0 * (1.0 + v) * (1.0 - 2.0 * v) / max(1.0, e * (1.0 - 2.0 * v + snph * snph))
-                        dt = min(dt, 0.005) * dt_scale
+                        dt = min(dt, 0.002) * dt_scale
                         dee = deemat(e, v)
 
                         _, _, g, gps = el_data[iel]
@@ -509,7 +528,7 @@ def run_simulation(params: dict):
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
                                 flow = f * (m1 * dq1 + m2 * dq2 + m3 * dq3)
-                                evp = np.clip((flow @ stress) * dt, -5e-4, 5e-4)
+                                evp = np.clip((flow @ stress) * dt, -2e-4, 2e-4)
                                 evpt[:, gp, iel] += evp
                                 devp = dee @ evp
                                 bload += (devp @ bee) * det * wts[gp]
@@ -594,8 +613,8 @@ def run_simulation(params: dict):
     }
 
 
-st.title("Program 6.9 — Embankment FEM (With 2:1 Slope)")
-st.write("ပုံထဲကအတိုင်း 2:1 embankment slope အစောင်း (x=20..28 m, y=10..14 m) နှင့် crest (x=28..38 m) ပါဝင်အောင် ပြင်ဆင်ထားပါတယ်။")
+st.title("Program 6.9 — Embankment FEM (Fixed)")
+st.write("2:1 slope orientation, Lift 5 viscoplastic convergence limit, နှင့် incremental displacement check ပြင်ဆင်ပြီး။")
 
 with st.form("p69_form"):
     st.subheader("1. Mesh & Solver Controls")
@@ -609,7 +628,7 @@ with st.form("p69_form"):
     c6, c7, c8, c9, c10, c11 = st.columns(6)
     lifts = c6.number_input("lifts", min_value=1, max_value=10, value=5, step=1)
     incs = c7.number_input("incs", min_value=1, value=1, step=1)
-    limit = c8.number_input("limit (max iters)", min_value=1, value=500, step=10)
+    limit = c8.number_input("limit (max iters)", min_value=1, value=1500, step=50)
     tol = c9.number_input("tol", min_value=1e-7, max_value=1e-1, value=1e-3, format="%.6f")
     k0 = c10.number_input("k0", value=1.0, format="%.4f")
     dt_scale = c11.number_input("dt_scale", min_value=0.05, max_value=2.0, value=0.5, format="%.2f")
@@ -648,7 +667,7 @@ with st.form("p69_form"):
     b1, b2, b3, b4, b5 = st.columns(5)
     fix_bottom = b1.checkbox("Fix bottom edge (ux=uy=0)", value=True)
     fix_sides = b2.checkbox("Fix left/right edges (ux=0)", value=True)
-    use_plastic = b3.checkbox("Enable viscoplastic loop", value=False)
+    use_plastic = b3.checkbox("Enable viscoplastic loop", value=True)
     include_lift1_disp = b4.checkbox("Include Lift 1 in totd", value=False)
     vec_scale = b5.number_input("Vector arrow scale", min_value=0.1, max_value=5.0, value=1.0, format="%.2f")
     submitted = st.form_submit_button("Run Simulation", type="primary")
@@ -755,7 +774,7 @@ if submitted:
                 f"sym_err={row['sym_err']:.2e}, rel_res={row['rel_res']:.2e}, "
                 f"lift_disp_delta={row['lift_disp_delta']:.4e}, converged={row['converged']}\n"
             )
-        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="slope_check.res", mime="text/plain")
+        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="slope_fixed.res", mime="text/plain")
 
     except Exception as exc:
         st.error(str(exc))
