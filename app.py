@@ -680,8 +680,10 @@ def run_simulation(params: dict):
                                 inc_plastic_gp += 1
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
-                                flow = min(f_eff, 25.0) * (m1 * dq1 + m2 * dq2 + m3 * dq3)
-                                evp = np.clip((flow @ stress) * dt, -1e-3, 1e-3)
+                                # Deviatoric excess only (avoid multiplying full geostatic stress)
+                                s_dev = stress - np.array([sigm, sigm, 0.0, sigm])
+                                flow = min(f_eff, 10.0) * (m1 * dq1 + m2 * dq2 + m3 * dq3)
+                                evp = np.clip((flow @ s_dev) * dt, -5e-4, 5e-4)
                                 evpt[:, gp, iel] += evp
                                 devp = dee @ evp
                                 bload += (bee.T @ devp) * det * wts[gp]
