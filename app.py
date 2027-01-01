@@ -5,7 +5,7 @@ import streamlit as st
 from scipy.sparse import csr_matrix, eye, lil_matrix
 from scipy.sparse.linalg import spsolve
 
-st.set_page_config(page_title="Program 6.9 - Embankment FEM (Elastic Check)", layout="wide")
+st.set_page_config(page_title="Program 6.9 - Embankment FEM (Fixed)", layout="wide")
 
 
 def deemat(e: float, v: float) -> np.ndarray:
@@ -148,6 +148,16 @@ def solve_sparse_safe(k_csr: csr_matrix, rhs: np.ndarray) -> np.ndarray:
     return np.nan_to_num(sol, nan=0.0, posinf=0.0, neginf=0.0)
 
 
+def ensure_ccw_q8(nodes: list, g_coord: np.ndarray) -> list:
+    coord = g_coord[:, np.array(nodes, dtype=int) - 1].T
+    der0 = shape_der_q8(0.0, 0.0)
+    jac0 = der0 @ coord
+    if float(np.linalg.det(jac0)) < 0.0:
+        # Keep corner 0, reverse remaining order while preserving midside pairing
+        return [nodes[0], nodes[7], nodes[6], nodes[5], nodes[4], nodes[3], nodes[2], nodes[1]]
+    return nodes
+
+
 def build_grid_p69(params: dict):
     fwidth = params["fwidth"]
     fdepth = params["fdepth"]
@@ -212,7 +222,7 @@ def build_grid_p69(params: dict):
             ]
             if y_mid <= f_top_y + 1e-9:
                 if x_mid <= f_right_x + 1e-9:
-                    elements.append(nodes)
+                    elements.append(ensure_ccw_q8(nodes, g_coord))
                     etypes.append(1)
                     el_lifts.append(1)
             else:
@@ -224,7 +234,7 @@ def build_grid_p69(params: dict):
                 if layer_idx <= active_lifts:
                     x_start_at_layer = toe_x + 2.0 * (layer_idx - 1)
                     if x_start_at_layer - 1e-9 <= x_mid <= f_right_x + 1e-9:
-                        elements.append(nodes)
+                        elements.append(ensure_ccw_q8(nodes, g_coord))
                         etypes.append(2)
                         el_lifts.append(layer_idx + 1)
 
@@ -283,7 +293,7 @@ def run_simulation(params: dict):
             der = shape_der_q8(xi, eta)
             jac = der @ coord
             det_raw = float(np.linalg.det(jac))
-            det = max(1e-6, abs(det_raw))
+            det = max(1e-9, abs(det_raw))
             deriv = np.linalg.solve(jac + 1e-12 * np.eye(2), der)
             bee = beemat_q8(deriv)
             gps.append((fun, gc, det, det_raw, bee))
@@ -336,6 +346,18 @@ def run_simulation(params: dict):
                         k_mat[gr - 1, gc_idx - 1] += km[r, c_idx]
 
         k_csr = k_mat.tocsr()
+        diag_abs = np.abs(k_csr.diagonal())
+        zero_diag_count = int(np.sum(diag_abs <= 1e-12))
+        # Pin any completely unreferenced/zero-diagonal DOF so direct solve stays well-posed
+        if zero_diag_count > 0:
+            k_lil = k_csr.tolil()
+            for idx in np.where(diag_abs <= 1e-12)[0]:
+                k_lil[idx, :] = 0.0
+                k_lil[:, idx] = 0.0
+                k_lil[idx, idx] = 1.0
+                gravlo[idx + 1] = 0.0
+            k_csr = k_lil.tocsr()
+
         sym_err = float(np.max(np.abs((k_csr - k_csr.T).data))) if k_csr.nnz > 0 else 0.0
         gravlo_inc = gravlo / incs
         lift_iters_total = 0
@@ -417,7 +439,6 @@ def run_simulation(params: dict):
                     if not converged:
                         converged_all = False
                     if not use_plastic:
-                        # Elastic check: accumulate incremental elastic stress on active elements
                         for iel in active_els:
                             e_val, v_val = (
                                 (params["e_f"], params["v_f"]) if etypes[iel] == 1 else (params["e_e"], params["v_e"])
@@ -442,6 +463,7 @@ def run_simulation(params: dict):
             "elements": oldele,
             "added": newele,
             "neq": neq,
+            "pinned_zero_dof": zero_diag_count,
             "iters_total": lift_iters_total,
             "sym_err": sym_err,
             "rel_res": max_res_rel,
@@ -476,8 +498,8 @@ def run_simulation(params: dict):
     }
 
 
-st.title("Program 6.9 — Embankment FEM (Elastic Stage Check)")
-st.write("Elastic stage check အတွက် `use_plastic` ကို default OFF ထားပြီး K-matrix symmetry, residual, Lift 1 displacement နှင့် stress sign များကို စစ်ဆေးနိုင်ပါတယ်။")
+st.title("Program 6.9 — Embankment FEM (Elastic Check Fixed)")
+st.write("CCW Q8 orientation, pinned disconnected DOFs, နှင့် elastic stress accumulation ပြင်ဆင်ထားသော version ဖြစ်ပါတယ်။")
 
 with st.form("p69_form"):
     st.subheader("1. Mesh & Solver Controls")
@@ -621,7 +643,7 @@ if submitted:
 
         ax.set_xlabel("x (m)")
         ax.set_ylabel("y (m)")
-        ax.set_title("Generated Q8 Mesh & Normalized Displacement Vectors (Elastic Check)")
+        ax.set_title("Generated Q8 Mesh & Normalized Displacement Vectors (Elastic Check Fixed)")
         ax.set_aspect("equal", adjustable="box")
         st.pyplot(fig)
 
@@ -629,9 +651,9 @@ if submitted:
         for row in res["history"]:
             buf.write(
                 f"Lift {row['lift']}: elements={row['elements']}, added={row['added']}, "
-                f"neq={row['neq']}, iters={row['iters_total']}, sym_err={row['sym_err']:.2e}, "
-                f"rel_res={row['rel_res']:.2e}, lift_disp_delta={row['lift_disp_delta']:.4e}, "
-                f"converged={row['converged']}\n"
+                f"neq={row['neq']}, pinned={row['pinned_zero_dof']}, iters={row['iters_total']}, "
+                f"sym_err={row['sym_err']:.2e}, rel_res={row['rel_res']:.2e}, "
+                f"lift_disp_delta={row['lift_disp_delta']:.4e}, converged={row['converged']}\n"
             )
         st.download_button("Download Elastic Check (.res)", data=buf.getvalue(), file_name="elastic_check.res", mime="text/plain")
 
