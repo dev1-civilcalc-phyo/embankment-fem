@@ -5,7 +5,7 @@ import streamlit as st
 from scipy.sparse import csr_matrix, eye, lil_matrix
 from scipy.sparse.linalg import spsolve
 
-st.set_page_config(page_title="Program 6.9 - Embankment FEM (Fixed)", layout="wide")
+st.set_page_config(page_title="Program 6.9 - Embankment FEM (Elastic Check)", layout="wide")
 
 
 def deemat(e: float, v: float) -> np.ndarray:
@@ -149,12 +149,17 @@ def solve_sparse_safe(k_csr: csr_matrix, rhs: np.ndarray) -> np.ndarray:
 
 
 def ensure_ccw_q8(nodes: list, g_coord: np.ndarray) -> list:
+    pts, _ = gauss_quad_2x2()
     coord = g_coord[:, np.array(nodes, dtype=int) - 1].T
-    der0 = shape_der_q8(0.0, 0.0)
-    jac0 = der0 @ coord
-    if float(np.linalg.det(jac0)) < 0.0:
-        # Keep corner 0, reverse remaining order while preserving midside pairing
-        return [nodes[0], nodes[7], nodes[6], nodes[5], nodes[4], nodes[3], nodes[2], nodes[1]]
+    dets = [float(np.linalg.det(shape_der_q8(xi, eta) @ coord)) for xi, eta in pts]
+    if min(dets) < 0.0:
+        # Flip xi (left <-> right) while preserving Q8 corner/midside roles:
+        # 0<->2, 1<->1, 6<->4, 7<->3, 5<->5
+        flipped = [nodes[2], nodes[1], nodes[0], nodes[7], nodes[6], nodes[5], nodes[4], nodes[3]]
+        coord_f = g_coord[:, np.array(flipped, dtype=int) - 1].T
+        dets_f = [float(np.linalg.det(shape_der_q8(xi, eta) @ coord_f)) for xi, eta in pts]
+        if min(dets_f) > min(dets):
+            return flipped
     return nodes
 
 
@@ -248,6 +253,9 @@ def run_simulation(params: dict):
     nels = g_num.shape[1]
     if nels == 0:
         raise ValueError("No elements generated from input geometry.")
+
+    active_node_mask = np.zeros(nn_total, dtype=bool)
+    active_node_mask[g_num.ravel() - 1] = True
 
     nf = np.ones((2, nn_total), dtype=int)
     if params["fix_bottom"]:
@@ -348,7 +356,6 @@ def run_simulation(params: dict):
         k_csr = k_mat.tocsr()
         diag_abs = np.abs(k_csr.diagonal())
         zero_diag_count = int(np.sum(diag_abs <= 1e-12))
-        # Pin any completely unreferenced/zero-diagonal DOF so direct solve stays well-posed
         if zero_diag_count > 0:
             k_lil = k_csr.tolil()
             for idx in np.where(diag_abs <= 1e-12)[0]:
@@ -480,6 +487,7 @@ def run_simulation(params: dict):
         if gy != 0:
             disp_xy[1, j] = totd[gy]
 
+    active_uy = disp_xy[1, active_node_mask]
     return {
         "g_coord": g_coord,
         "g_num": g_num,
@@ -488,18 +496,19 @@ def run_simulation(params: dict):
         "tensor": tensor,
         "totd": totd,
         "disp_xy": disp_xy,
+        "active_node_mask": active_node_mask,
         "history": history,
         "min_det_raw": min_det_raw,
         "max_totd": float(np.max(np.abs(totd))),
-        "min_uy": float(np.min(disp_xy[1, :])),
-        "max_uy": float(np.max(disp_xy[1, :])),
+        "min_uy": float(np.min(active_uy)),
+        "max_uy": float(np.max(active_uy)),
         "min_syy": float(np.min(tensor[1, :, :])),
         "max_syy": float(np.max(tensor[1, :, :])),
     }
 
 
 st.title("Program 6.9 — Embankment FEM (Elastic Check Fixed)")
-st.write("CCW Q8 orientation, pinned disconnected DOFs, နှင့် elastic stress accumulation ပြင်ဆင်ထားသော version ဖြစ်ပါတယ်။")
+st.write("Q8 Jacobian orientation (all GPs), active-node diagnostics, နှင့် elastic stress accumulation ပြင်ဆင်ထားသော version ဖြစ်ပါတယ်။")
 
 with st.form("p69_form"):
     st.subheader("1. Mesh & Solver Controls")
@@ -603,7 +612,7 @@ if submitted:
             f"Total generated nodes: {res['g_coord'].shape[1]}",
             f"Min raw Jacobian det(J): {res['min_det_raw']:.6e}",
             f"Max cumulative displacement norm (|totd|): {res['max_totd']:.6e}",
-            f"uy range (min / max): {res['min_uy']:.6e} / {res['max_uy']:.6e}",
+            f"Active uy range (min / max): {res['min_uy']:.6e} / {res['max_uy']:.6e}",
             f"syy range (min / max, Gauss): {res['min_syy']:.4f} / {res['max_syy']:.4f}",
         ])
         st.text(summary_text)
@@ -624,16 +633,19 @@ if submitted:
             ax.plot(poly[:, 0], poly[:, 1], color=color, linewidth=0.9)
 
         disp_xy = res["disp_xy"]
-        mag = np.hypot(disp_xy[0], disp_xy[1])
-        max_mag = float(np.max(mag))
+        mask = res["active_node_mask"]
+        mag = np.hypot(disp_xy[0, mask], disp_xy[1, mask])
+        max_mag = float(np.max(mag)) if mag.size > 0 else 0.0
         if max_mag > 0:
-            norm_u = (disp_xy[0] / max_mag) * 1.4 * float(vec_scale)
-            norm_v = (disp_xy[1] / max_mag) * 1.4 * float(vec_scale)
+            norm_u = np.zeros_like(disp_xy[0])
+            norm_v = np.zeros_like(disp_xy[1])
+            norm_u[mask] = (disp_xy[0, mask] / max_mag) * 1.4 * float(vec_scale)
+            norm_v[mask] = (disp_xy[1, mask] / max_mag) * 1.4 * float(vec_scale)
             ax.quiver(
-                g_coord[0],
-                g_coord[1],
-                norm_u,
-                norm_v,
+                g_coord[0, mask],
+                g_coord[1, mask],
+                norm_u[mask],
+                norm_v[mask],
                 color="#222222",
                 angles="xy",
                 scale_units="xy",
@@ -659,3 +671,4 @@ if submitted:
 
     except Exception as exc:
         st.error(str(exc))
+
