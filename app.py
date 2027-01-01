@@ -367,7 +367,6 @@ def run_simulation(params: dict):
     dt_scale = float(params["dt_scale"])
     include_lift1_disp = bool(params.get("include_lift1_disp", False))
     use_plastic = bool(params["use_plastic"])
-    srf_val = float(params.get("srf", 1.0))
 
     el_data = []
     neg_det_indices = []
@@ -518,17 +517,18 @@ def run_simulation(params: dict):
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
 
-                            # Effective Tresca/MC mobilization so SRF sweep responds cleanly
+                            # Combine Mohr-Coulomb, deviatoric shear, and 2D Mohr circle radius so SRF sweep responds
                             tau_eq = dsbar / math.sqrt(3.0)
-                            f_mob = tau_eq - max(0.25, c)
-                            f_eff = max(f, f_mob)
+                            tau_2d = 0.5 * abs(float(stress[0]) - float(stress[1]))
+                            c_floor = max(0.25, c)
+                            f_eff = max(f, tau_eq - c_floor, tau_2d - c_floor)
                             max_f_seen = max(max_f_seen, f_eff)
 
                             if f_eff > 0.0:
                                 inc_plastic_gp += 1
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
-                                flow = f_eff * (m1 * dq1 + m2 * dq2 + m3 * dq3)
+                                flow = min(f_eff, 50.0) * (m1 * dq1 + m2 * dq2 + m3 * dq3)
                                 evp = np.clip((flow @ stress) * dt, -5e-3, 5e-3)
                                 evpt[:, gp, iel] += evp
                                 devp = dee @ evp
@@ -543,7 +543,6 @@ def run_simulation(params: dict):
                                 bdylds[gr] += bload[r]
 
                     plastic_gp_total += inc_plastic_gp
-                    # Keep iterating while plastic redistribution is still active
                     if inc_plastic_gp > 0 and iters < min(limit, 25):
                         converged = False
 
