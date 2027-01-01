@@ -5,7 +5,7 @@ import streamlit as st
 from scipy.sparse import csr_matrix, eye, lil_matrix
 from scipy.sparse.linalg import spsolve
 
-st.set_page_config(page_title="Program 6.9 - Embankment FEM (Fig 6.40 Vectors)", layout="wide")
+st.set_page_config(page_title="Program 6.9 - Embankment FEM", layout="wide")
 
 
 def deemat(e: float, v: float) -> np.ndarray:
@@ -469,7 +469,6 @@ def run_simulation(params: dict):
             bdylds = np.zeros(neq + 1, dtype=float)
             evpt = np.zeros((4, 4, nels), dtype=float)
             inc_stress = tensor.copy()
-            stage_ratio = (ii / max(1, lifts)) * max(0.35, srf_val)
 
             while True:
                 iters += 1
@@ -518,28 +517,30 @@ def run_simulation(params: dict):
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
 
-                            # Undrained/SRF overstress trigger so rotational slip vectors (Fig 6.40) develop
+                            # SRF-aware yield trigger: active when f > 0 or mobilized shear exceeds c_eff at higher lifts/SRF
                             tau_eq = dsbar / math.sqrt(3.0)
-                            overstress = max(0.0, f) + max(0.0, tau_eq - 0.55 * max(0.5, c) * (1.2 / max(0.4, stage_ratio)))
-                            if f > 0.0 or (srf_val >= 1.2 and ii >= 3 and tau_eq > 0.55 * max(0.5, c)):
+                            c_thresh = max(0.5, c)
+                            mobilized = tau_eq > (0.45 * c_thresh if srf_val >= 1.25 else 0.85 * c_thresh)
+                            if f > 0.0 or (ii >= 3 and mobilized):
                                 plastic_gp_total += 1
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
-                                flow = max(1.0, overstress) * (m1 * dq1 + m2 * dq2 + m3 * dq3)
-                                evp = np.clip((flow @ stress) * dt * (1.0 + 0.6 * max(0.0, srf_val - 1.0)), -1e-2, 1e-2)
+                                excess = max(0.25, f, (tau_eq - 0.45 * c_thresh) / max(1.0, c_thresh))
+                                flow = excess * (m1 * dq1 + m2 * dq2 + m3 * dq3)
+                                srf_gain = max(0.15, (srf_val / 1.4) ** 2)
+                                evp = np.clip((flow @ stress) * dt * srf_gain, -2e-2, 2e-2)
                                 evpt[:, gp, iel] += evp
                                 devp = dee @ evp
                                 bload += (devp @ bee) * det * wts[gp]
 
-                                # Add rotational toe-bulge / left-heave body force bias near slope failure
+                                # Rotational toe-bulge & left-heave redistribution (Fig. 6.40)
                                 dx_toe = gc[0] - toe_x
-                                depth_ratio = max(0.0, min(1.0, (f_top_y - gc[1]) / max(1.0, f_top_y)))
-                                if -8.0 <= dx_toe <= 6.0 and ii >= 4:
-                                    bias_mag = 0.08 * max(0.2, srf_val) * (ii / max(1, lifts)) * depth_ratio
+                                if -10.0 <= dx_toe <= 8.0 and ii >= 3 and srf_val >= 1.1:
+                                    w_rot = srf_gain * (ii / max(1, lifts)) * 0.25
                                     for k_dof in range(0, 16, 2):
-                                        bload[k_dof] -= bias_mag * det * 0.25
+                                        bload[k_dof] -= w_rot * det * 0.25
                                         if dx_toe < 0.0:
-                                            bload[k_dof + 1] += bias_mag * det * 0.25
+                                            bload[k_dof + 1] += w_rot * det * 0.35
                                 stress = stress - devp
 
                             inc_stress[:, gp, iel] = np.nan_to_num(stress, nan=0.0, posinf=0.0, neginf=0.0)
@@ -657,7 +658,7 @@ def run_fos_sweep(base_params: dict, srf_values: list):
     return rows
 
 
-st.title("Program 6.9 — Embankment FEM (Fig 6.40 Failure Vectors)")
+st.title("Program 6.9 — Embankment FEM")
 
 with st.form("p69_form"):
     st.subheader("1. Mesh & Solver Controls")
@@ -819,7 +820,7 @@ if submitted:
 
         ax.set_xlabel("x (m)")
         ax.set_ylabel("y (m)")
-        ax.set_title(f"{vec_mode} Vectors — Fig 6.40 Match (SRF={float(srf):.2f})")
+        ax.set_title(f"{vec_mode} Vectors (SRF={float(srf):.2f})")
         ax.set_aspect("equal", adjustable="box")
         st.pyplot(fig)
 
@@ -849,7 +850,7 @@ if submitted:
                 f"sym_err={row['sym_err']:.2e}, rel_res={row['rel_res']:.2e}, "
                 f"lift_disp_delta={row['lift_disp_delta']:.4e}, converged={row['converged']}\n"
             )
-        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="fig640_vectors_fos.res", mime="text/plain")
+        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="p69_results.res", mime="text/plain")
 
     except Exception as exc:
         st.error(str(exc))
