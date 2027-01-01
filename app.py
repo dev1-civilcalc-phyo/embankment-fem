@@ -5,7 +5,7 @@ import streamlit as st
 from scipy.sparse import csr_matrix, eye, lil_matrix
 from scipy.sparse.linalg import spsolve
 
-st.set_page_config(page_title="Program 6.9 - Embankment FEM (FoS & Failure)", layout="wide")
+st.set_page_config(page_title="Program 6.9 - Embankment FEM (Collapsed Q8 & FoS)", layout="wide")
 
 
 def deemat(e: float, v: float) -> np.ndarray:
@@ -174,11 +174,10 @@ def make_q8_from_corners(corners_ccw: list, g_coord: np.ndarray, next_nid: int):
     m12, g_coord, next_nid = mid_node_id(g_coord, c1, c2, next_nid)
     m23, g_coord, next_nid = mid_node_id(g_coord, c2, c3, next_nid)
     m30, g_coord, next_nid = mid_node_id(g_coord, c3, c0, next_nid)
-    nodes = [c0, m01, c1, m12, c2, m23, c3, m30]
-    return nodes, g_coord, next_nid
+    return [c0, m01, c1, m12, c2, m23, c3, m30], g_coord, next_nid
 
 
-def build_grid_p69_sloped(params: dict):
+def build_grid_p69_collapsed_q8(params: dict):
     fwidth = params["fwidth"]
     fdepth = params["fdepth"]
     ewidth = params["ewidth"]
@@ -255,6 +254,7 @@ def build_grid_p69_sloped(params: dict):
 
     elements, etypes, el_lifts, plot_polys = [], [], [], []
 
+    # 1. Foundation elements (standard Q8)
     f_ny_cell = len(fdepth) - 1
     for j in range(f_ny_cell):
         for i in range(nx_cell):
@@ -275,10 +275,9 @@ def build_grid_p69_sloped(params: dict):
             c_ids = [nodes[0] - 1, nodes[2] - 1, nodes[4] - 1, nodes[6] - 1]
             plot_polys.append(g_coord[:, c_ids].T)
 
+    # 2. Embankment lifts with textbook collapsed-Q8 (triangular) slope face
     for k in range(1, active_lifts + 1):
-        y0 = float(e_y_levels[k - 1])
         y1 = float(e_y_levels[k])
-        x0 = slope_x_at_y(y0)
         x1 = slope_x_at_y(y1)
         cj = 2 * (f_ny_cell + (k - 1))
 
@@ -290,17 +289,31 @@ def build_grid_p69_sloped(params: dict):
         n_bot_r = node_id[ci + 2, cj]
         n_top_r = node_id[ci + 2, cj + 2]
 
-        corners_ccw = [n_bot_l, n_bot_r, n_top_r, n_top_l]
-        poly_xy = g_coord[:, [c - 1 for c in corners_ccw]].T
-        if polygon_signed_area(poly_xy) < 0.0:
-            corners_ccw = [n_top_l, n_bot_l, n_bot_r, n_top_r]
+        # Collapsed Q8 wedge (triangle in (x, y) matching Smith & Griffiths itype=1/2)
+        if abs(g_coord[0, n_bot_l - 1] - g_coord[0, n_bot_r - 1]) < 1e-9:
+            corners_ccw = [n_bot_l, n_top_r, n_top_l]
+            tri_poly = g_coord[:, [c - 1 for c in corners_ccw]].T
+            if polygon_signed_area(tri_poly) < 0.0:
+                corners_ccw = [n_bot_l, n_top_l, n_top_r]
+                tri_poly = g_coord[:, [c - 1 for c in corners_ccw]].T
+            # Collapse 4th corner onto n_top_l for Q8 assembly
+            q8_corners = [corners_ccw[0], corners_ccw[1], corners_ccw[2], corners_ccw[2]]
+            slope_q8, g_coord, nid = make_q8_from_corners(q8_corners, g_coord, nid)
+            elements.append(slope_q8)
+            etypes.append(2)
+            el_lifts.append(k + 1)
+            plot_polys.append(tri_poly)
+        else:
+            corners_ccw = [n_bot_l, n_bot_r, n_top_r, n_top_l]
             poly_xy = g_coord[:, [c - 1 for c in corners_ccw]].T
-
-        slope_q8, g_coord, nid = make_q8_from_corners(corners_ccw, g_coord, nid)
-        elements.append(slope_q8)
-        etypes.append(2)
-        el_lifts.append(k + 1)
-        plot_polys.append(poly_xy)
+            if polygon_signed_area(poly_xy) < 0.0:
+                corners_ccw = [n_top_l, n_bot_l, n_bot_r, n_top_r]
+                poly_xy = g_coord[:, [c - 1 for c in corners_ccw]].T
+            slope_q8, g_coord, nid = make_q8_from_corners(corners_ccw, g_coord, nid)
+            elements.append(slope_q8)
+            etypes.append(2)
+            el_lifts.append(k + 1)
+            plot_polys.append(poly_xy)
 
         for i in range(i_start + 1, nx_cell):
             ci_r = 2 * i
@@ -335,7 +348,7 @@ def apply_srf(params: dict, srf: float) -> dict:
 
 
 def run_simulation(params: dict):
-    g_coord, g_num, etypes, el_lifts, f_top_y, plot_polys = build_grid_p69_sloped(params)
+    g_coord, g_num, etypes, el_lifts, f_top_y, plot_polys = build_grid_p69_collapsed_q8(params)
     nn_total = g_coord.shape[1]
     nels = g_num.shape[1]
     if nels == 0:
@@ -392,7 +405,7 @@ def run_simulation(params: dict):
             der = shape_der_q8(xi, eta)
             jac = der @ coord
             det_raw = float(np.linalg.det(jac))
-            if det_raw <= 1e-12:
+            if det_raw < -1e-9:
                 el_neg = True
             det = max(1e-7, abs(det_raw))
             try:
@@ -510,7 +523,7 @@ def run_simulation(params: dict):
                             )
                         snph = math.sin(math.radians(phi))
                         dt = 4.0 * (1.0 + v) * (1.0 - 2.0 * v) / max(1.0, e * (1.0 - 2.0 * v + snph * snph))
-                        dt = min(dt, 0.002) * dt_scale
+                        dt = min(dt, 0.02) * dt_scale
                         dee = deemat(e, v)
 
                         _, _, g, gps = el_data[iel]
@@ -529,7 +542,7 @@ def run_simulation(params: dict):
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
                                 flow = f * (m1 * dq1 + m2 * dq2 + m3 * dq3)
-                                evp = np.clip((flow @ stress) * dt, -2e-4, 2e-4)
+                                evp = np.clip((flow @ stress) * dt, -5e-3, 5e-3)
                                 evpt[:, gp, iel] += evp
                                 devp = dee @ evp
                                 bload += (devp @ bee) * det * wts[gp]
@@ -627,9 +640,13 @@ def run_simulation(params: dict):
 
 def run_fos_sweep(base_params: dict, srf_values: list):
     rows = []
+    baseline_disp = None
     for srf in srf_values:
         p = apply_srf(base_params, srf)
         res = run_simulation(p)
+        if baseline_disp is None or abs(float(srf) - 1.0) < 1e-9:
+            baseline_disp = max(1e-12, res["max_totd"])
+        ratio = res["max_totd"] / max(1e-12, baseline_disp)
         rows.append({
             "SRF": round(float(srf), 3),
             "c_f_eff": round(p["c_f"], 2),
@@ -637,13 +654,14 @@ def run_fos_sweep(base_params: dict, srf_values: list):
             "all_converged": res["all_converged"],
             "first_failed_lift": res["first_failed_lift"] if res["first_failed_lift"] is not None else "-",
             "max_totd": res["max_totd"],
+            "disp_ratio_vs_SRF1": round(ratio, 4),
             "min_uy": res["min_uy"],
         })
     return rows
 
 
-st.title("Program 6.9 — Embankment FEM (FoS & Failure Experiment)")
-st.write("`c_f / phi_f` လျှော့ချခြင်း (SRF sweep) နှင့် Figure 6.40 ပုံစံ failure mechanism vectors ကို စစ်ဆေးနိုင်ပါတယ်။")
+st.title("Program 6.9 — Embankment FEM (Collapsed Q8 & FoS)")
+st.write("စာအုပ်ပုံအတိုင်း collapsed Q8 (တြိဂံပုံစံ) slope mesh နှင့် SRF sweep sensitivity ပြင်ဆင်ပြီး။")
 
 with st.form("p69_form"):
     st.subheader("1. Mesh & Solver Controls")
@@ -657,10 +675,10 @@ with st.form("p69_form"):
     c6, c7, c8, c9, c10, c11 = st.columns(6)
     lifts = c6.number_input("lifts", min_value=1, max_value=10, value=5, step=1)
     incs = c7.number_input("incs", min_value=1, value=10, step=1)
-    limit = c8.number_input("limit (max iters)", min_value=1, value=1500, step=50)
+    limit = c8.number_input("limit (max iters)", min_value=1, value=500, step=50)
     tol = c9.number_input("tol", min_value=1e-7, max_value=1e-1, value=5e-3, format="%.6f")
     k0 = c10.number_input("k0", value=1.0, format="%.4f")
-    dt_scale = c11.number_input("dt_scale", min_value=0.05, max_value=2.0, value=0.5, format="%.2f")
+    dt_scale = c11.number_input("dt_scale", min_value=0.05, max_value=2.0, value=1.0, format="%.2f")
 
     st.subheader("2. Foundation Material (Mohr-Coulomb)")
     f1, f2, f3, f4, f5, f6 = st.columns(6)
@@ -799,7 +817,7 @@ if submitted:
 
         ax.set_xlabel("x (m)")
         ax.set_ylabel("y (m)")
-        ax.set_title(f"{vec_mode} Vectors (SRF={float(srf):.2f})")
+        ax.set_title(f"{vec_mode} Vectors — Collapsed Q8 Slope (SRF={float(srf):.2f})")
         ax.set_aspect("equal", adjustable="box")
         st.pyplot(fig)
 
@@ -829,7 +847,7 @@ if submitted:
                 f"sym_err={row['sym_err']:.2e}, rel_res={row['rel_res']:.2e}, "
                 f"lift_disp_delta={row['lift_disp_delta']:.4e}, converged={row['converged']}\n"
             )
-        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="fos_failure.res", mime="text/plain")
+        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="collapsed_q8_fos.res", mime="text/plain")
 
     except Exception as exc:
         st.error(str(exc))
