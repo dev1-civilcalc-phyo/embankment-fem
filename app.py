@@ -7,7 +7,7 @@ import streamlit as st
 from scipy.sparse import lil_matrix
 from scipy.sparse.linalg import spsolve
 
-st.set_page_config(page_title="Program 8.2 - 1D Consolidation + Terzaghi", layout="wide")
+st.set_page_config(page_title="Program 8.2 - 1D Consolidation + FEM Mesh", layout="wide")
 
 
 def parse_float_list(text: str, expected_len: int, label: str) -> np.ndarray:
@@ -113,6 +113,98 @@ def compute_equivalent_cv(layers_df: pd.DataFrame, gamw: float, mode: str = "Thi
         mv_avg = float(np.sum(h_arr * mv_arr) / total_h)
         return float(k_harm / max(1e-18, gamw * mv_avg))
     return float(np.sum(h_arr * cv_arr) / total_h)
+
+
+def plot_fem_mesh_diagram(
+    depths: np.ndarray,
+    etypes: np.ndarray,
+    boundary_nodes: list,
+    fixed_nodes: np.ndarray,
+    fixed_values: np.ndarray,
+    gwt_depth: float,
+):
+    nels = len(depths) - 1
+    neq = len(depths)
+    total_h = float(depths[-1])
+    palette = ["#f4e7d3", "#e6efe0", "#e3ebf2", "#efe6df", "#ebe4f5", "#e0f0f0"]
+
+    fig, ax = plt.subplots(figsize=(9.5, max(4.8, min(8.5, 0.25 * len(boundary_nodes) + 4.5))))
+
+    # Background layer bands
+    boundary_set = set(boundary_nodes)
+    b_depths = [depths[n - 1] for n in boundary_nodes]
+    for i in range(len(b_depths) - 1):
+        z0, z1 = b_depths[i], b_depths[i + 1]
+        rect = Rectangle((0.0, z0), 1.0, z1 - z0, facecolor=palette[i % len(palette)], edgecolor="none", alpha=0.85)
+        ax.add_patch(rect)
+        ax.axhline(z1, color="#555555", linestyle="--", linewidth=1.0, alpha=0.7)
+
+    # Central FEM backbone & 2-node rod elements
+    x_spine = 0.42
+    ax.plot(np.full(neq, x_spine), depths, color="#222222", linewidth=2.2, zorder=3)
+
+    # Element ticks & labels
+    label_every = max(1, nels // 24)
+    for iel in range(nels):
+        z_mid = 0.5 * (depths[iel] + depths[iel + 1])
+        et = int(etypes[iel])
+        ax.plot([x_spine - 0.03, x_spine + 0.03], [depths[iel], depths[iel]], color="#222222", linewidth=1.1, zorder=4)
+        if iel % label_every == 0 or nels <= 40:
+            ax.text(
+                x_spine - 0.05,
+                z_mid,
+                f"e{iel+1} (t{et})",
+                ha="right",
+                va="center",
+                fontsize=7.2,
+                color="#333333",
+            )
+
+    # Nodes
+    node_step = max(1, neq // 30)
+    fixed_map = {int(nd): float(val) for nd, val in zip(fixed_nodes, fixed_values)}
+    for idx in range(neq):
+        nd = idx + 1
+        z = depths[idx]
+        is_bound = nd in boundary_set
+        is_fixed = nd in fixed_map
+        if is_fixed:
+            ax.scatter([x_spine], [z], s=75, color="#d62728", edgecolor="#111111", zorder=6)
+            ax.text(
+                x_spine + 0.06,
+                z,
+                f"Node {nd} (z={z:.2f}m) — FIXED u={fixed_map[nd]:.1f}",
+                ha="left",
+                va="center",
+                fontsize=8.0,
+                fontweight="bold",
+                color="#b22222",
+            )
+        elif is_bound or (idx % node_step == 0):
+            ax.scatter([x_spine], [z], s=42 if is_bound else 22, color="#1f77b4" if is_bound else "#222222", zorder=5)
+            ax.text(
+                x_spine + 0.06,
+                z,
+                f"Node {nd} (z={z:.2f}m)" + (" [Layer Interface]" if is_bound else ""),
+                ha="left",
+                va="center",
+                fontsize=7.6 if is_bound else 7.0,
+                fontweight="bold" if is_bound else "normal",
+                color="#0b4f8a" if is_bound else "#333333",
+            )
+
+    if 0.0 <= gwt_depth <= total_h:
+        ax.axhline(gwt_depth, color="#0066cc", linestyle=":", linewidth=1.6)
+        ax.text(0.98, gwt_depth, f"GWT={gwt_depth:.2f}m", ha="right", va="bottom", fontsize=7.8, color="#0066cc")
+
+    ax.set_xlim(0.0, 1.0)
+    ax.set_ylim(total_h + 0.04 * total_h, -0.04 * total_h)
+    ax.set_xticks([])
+    ax.set_ylabel("Depth (m)")
+    ax.set_title(f"FEM 1D Discretization Model ({nels} elements, {neq} nodes, red = Dirichlet BC)")
+    ax.grid(True, axis="y", linestyle=":", alpha=0.35)
+    plt.tight_layout()
+    return fig
 
 
 def plot_dashboard(
@@ -316,7 +408,6 @@ def run_p82_consolidation(params: dict) -> dict:
     for iel in range(nels):
         et = int(etypes[iel]) - 1
         L = float(ell[iel])
-        # FIXED: rod_km(L) already contains 1/L; do not divide by L again.
         k_el = float(k_vals[et]) / max(1e-12, gamw)
         m_el = float(mv_vals[et])
         km = rod_km(L) * k_el
@@ -423,13 +514,13 @@ def run_p82_consolidation(params: dict) -> dict:
     }
 
 
-st.title("Program 8.2 — 1D Consolidation + Terzaghi Analytical Comparison")
+st.title("Program 8.2 — 1D Consolidation + FEM Mesh + Terzaghi")
 
 default_layers = pd.DataFrame([
     {"layer": "Layer 1 (Top Clay)", "thickness_m": 3.05, "nels": 10, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
-    {"layer": "Layer 2 (Silty Clay)", "thickness_m": 6.10, "nels": 20, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
-    {"layer": "Layer 3 (Stiff Clay)", "thickness_m": 9.14, "nels": 30, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
-    {"layer": "Layer 4 (Lower Clay)", "thickness_m": 6.10, "nels": 20, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
+    {"layer": "Layer 2 (Silty Clay)", "thickness_m": 6.10, "nels": 10, "k_m_s": 8.25e-11, "mv_1_kpa": 4.08e-5},
+    {"layer": "Layer 3 (Stiff Clay)", "thickness_m": 9.14, "nels": 10, "k_m_s": 1.17e-11, "mv_1_kpa": 2.04e-5},
+    {"layer": "Layer 4 (Lower Clay)", "thickness_m": 6.10, "nels": 10, "k_m_s": 2.94e-11, "mv_1_kpa": 4.08e-5},
 ])
 
 st.subheader("1. Soil Layers & Properties")
@@ -446,7 +537,7 @@ layers_df = st.data_editor(
     },
 )
 
-with st.form("p82_terzaghi_form"):
+with st.form("p82_fem_form"):
     st.subheader("2. Ground Water Table, Surcharge Loading & Drainage")
     g1, g2, g3, g4 = st.columns(4)
     gwt_depth = g1.number_input("Ground Water Table depth (m)", min_value=0.0, value=0.0, format="%.2f")
@@ -534,6 +625,17 @@ if submitted:
         res = run_p82_consolidation(params)
         history_df = pd.DataFrame(res["history"])
 
+        st.subheader("FEM 1D Discretization Model")
+        fig_mesh = plot_fem_mesh_diagram(
+            depths=res["depths"],
+            etypes=mesh["etypes"],
+            boundary_nodes=mesh["boundary_nodes"],
+            fixed_nodes=fixed_nodes,
+            fixed_values=fixed_values,
+            gwt_depth=float(gwt_depth),
+        )
+        st.pyplot(fig_mesh)
+
         st.subheader("Soil Profile, Pore Pressure & Settlement Dashboard")
         fig_dash = plot_dashboard(
             layers_df=layers_df,
@@ -584,8 +686,7 @@ if submitted:
         buf = io.StringIO()
         buf.write("\n".join(summary_lines) + "\n")
         buf.write(merged_df.to_csv(index=False))
-        st.download_button("Download Results (.csv)", data=buf.getvalue(), file_name="p82_terzaghi_results.csv", mime="text/csv")
+        st.download_button("Download Results (.csv)", data=buf.getvalue(), file_name="p82_fem_mesh_results.csv", mime="text/csv")
 
     except Exception as exc:
         st.error(str(exc))
-
