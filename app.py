@@ -142,7 +142,6 @@ def solve_sparse_safe(k_csr, rhs: np.ndarray) -> np.ndarray:
             return sol
     except Exception:
         pass
-    # Small diagonal regularization fallback for near-incompressible / singular cases
     scale = max(1.0, float(np.max(np.abs(k_csr.diagonal()))) if k_csr.shape[0] > 0 else 1.0)
     k_reg = k_csr + (1e-8 * scale) * eye(k_csr.shape[0], format="csr")
     sol = spsolve(k_reg, rhs)
@@ -157,7 +156,6 @@ def build_grid(params: dict):
     enye = params["enye"]
     lifts = params["lifts"]
 
-    # Convert edepth elevations to layer thicknesses above foundation top
     e_thick = np.diff(edepth)
     e_thick = np.where(e_thick <= 0, 1.0, e_thick)
     e_y_levels = float(fdepth[-1]) + np.concatenate([[0.0], np.cumsum(e_thick)])
@@ -263,7 +261,6 @@ def run_simulation(params: dict):
 
     pts, wts = gauss_quad_2x2()
     tensor = np.zeros((4, 4, nels), dtype=float)
-    evpt = np.zeros((4, 4, nels), dtype=float)
     totd = np.zeros(neq + 1, dtype=float)
     history = []
 
@@ -271,6 +268,26 @@ def run_simulation(params: dict):
     incs = max(1, params["incs"])
     limit = max(1, params["limit"])
     tol = max(1e-12, params["tol"])
+    relax = float(params["relax"])
+
+    # Precompute element matrices/derivatives
+    el_data = []
+    for iel in range(nels):
+        nodes = g_num[:, iel] - 1
+        coord = g_coord[:, nodes].T
+        g = np.array([nf[0, nodes[k // 2]] if k % 2 == 0 else nf[1, nodes[k // 2]] for k in range(16)], dtype=int)
+        gps = []
+        for gp in range(4):
+            xi, eta = pts[gp]
+            fun = shape_fun_q8(xi, eta)
+            gc = fun @ coord
+            der = shape_der_q8(xi, eta)
+            jac = der @ coord
+            det = max(1e-6, abs(float(np.linalg.det(jac))))
+            deriv = np.linalg.solve(jac + 1e-12 * np.eye(2), der)
+            bee = beemat_q8(deriv)
+            gps.append((fun, gc, det, bee))
+        el_data.append((nodes, coord, g, gps))
 
     for ii in range(1, lifts + 1):
         active_mask = el_lifts <= ii
@@ -292,29 +309,16 @@ def run_simulation(params: dict):
             if el_lifts[iel] < ii:
                 gamma = 0.0
 
-            nodes = g_num[:, iel] - 1
-            coord = g_coord[:, nodes].T
-            g = np.array([nf[0, nodes[k // 2]] if k % 2 == 0 else nf[1, nodes[k // 2]] for k in range(16)], dtype=int)
-
+            _, _, g, gps = el_data[iel]
             dee = deemat(e, v)
             km = np.zeros((16, 16), dtype=float)
             eld = np.zeros(16, dtype=float)
 
-            for gp in range(4):
-                xi, eta = pts[gp]
-                fun = shape_fun_q8(xi, eta)
-                gc = fun @ coord
+            for gp, (fun, gc, det, bee) in enumerate(gps):
                 if ii == 1 and etypes[iel] == 1:
                     syy0 = -1.0 * max(0.0, f_top_y - gc[1]) * params["gama_f"]
                     sxx0 = params["k0"] * syy0
                     tensor[:, gp, iel] = [sxx0, syy0, 0.0, sxx0]
-
-                der = shape_der_q8(xi, eta)
-                jac = der @ coord
-                det = abs(float(np.linalg.det(jac))) + 1e-6
-                deriv = np.linalg.solve(jac + 1e-12 * np.eye(2), der)
-                bee = beemat_q8(deriv)
-
                 km += (bee.T @ dee @ bee) * det * wts[gp]
                 for k in range(1, 16, 2):
                     eld[k] += fun[k // 2] * det * wts[gp]
@@ -339,16 +343,15 @@ def run_simulation(params: dict):
             iters = 0
             oldis = np.zeros(neq + 1, dtype=float)
             bdylds = np.zeros(neq + 1, dtype=float)
-            evpt[:, :, active_els] = 0.0
+            inc_stress_delta = np.zeros((4, 4, nels), dtype=float)
 
             while True:
                 iters += 1
                 loads = np.zeros(neq + 1, dtype=float)
-                rhs = (gravlo_inc + bdylds)[1:]
-                loads[1:] = solve_sparse_safe(k_csr, rhs)
+                loads[1:] = solve_sparse_safe(k_csr, (gravlo_inc + bdylds)[1:])
 
                 diff = float(np.max(np.abs(loads[1:] - oldis[1:])))
-                denom = max(1e-12, float(np.max(np.abs(loads[1:]))))
+                denom = max(1e-9, float(np.max(np.abs(loads[1:]))))
                 converged = (iters > 1) and (diff / denom <= tol)
                 if not params["use_plastic"]:
                     converged = True
@@ -368,38 +371,30 @@ def run_simulation(params: dict):
                             )
                         snph = math.sin(math.radians(phi))
                         dt = 4.0 * (1.0 + v) * (1.0 - 2.0 * v) / max(1.0, e * (1.0 - 2.0 * v + snph * snph))
-                        dt = min(dt, 0.005)
+                        dt = min(dt, 0.002)
                         dee = deemat(e, v)
 
-                        nodes = g_num[:, iel] - 1
-                        coord = g_coord[:, nodes].T
-                        g = np.array([nf[0, nodes[k // 2]] if k % 2 == 0 else nf[1, nodes[k // 2]] for k in range(16)], dtype=int)
+                        _, _, g, gps = el_data[iel]
                         eld = loads[g]
                         bload = np.zeros(16, dtype=float)
 
-                        for gp in range(4):
-                            xi, eta = pts[gp]
-                            der = shape_der_q8(xi, eta)
-                            jac = der @ coord
-                            det = abs(float(np.linalg.det(jac))) + 1e-6
-                            deriv = np.linalg.solve(jac + 1e-12 * np.eye(2), der)
-                            bee = beemat_q8(deriv)
-
-                            eps = bee @ eld - evpt[:, gp, iel]
-                            sigma = dee @ eps
-                            stress = tensor[:, gp, iel] if ii == 1 else tensor[:, gp, iel] + sigma
-                            stress = np.clip(stress, -1e8, 1e8)
-                            sigm, dsbar, lode_theta = invar(stress)
+                        for gp, (_, _, det, bee) in enumerate(gps):
+                            dsigma = dee @ (bee @ eld)
+                            trial_stress = tensor[:, gp, iel] + (0.0 if ii == 1 else dsigma)
+                            sigm, dsbar, lode_theta = invar(trial_stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
 
                             if f > 0.0:
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
-                                m1, m2, m3 = formm(stress)
+                                m1, m2, m3 = formm(trial_stress)
                                 flow = f * (m1 * dq1 + m2 * dq2 + m3 * dq3)
-                                evp = (flow @ stress) * dt
-                                evp = np.clip(evp, -0.05, 0.05)
-                                evpt[:, gp, iel] = np.clip(evpt[:, gp, iel] + evp, -1.0, 1.0)
-                                bload += ((dee @ evp) @ bee) * det * wts[gp]
+                                evp = (flow @ trial_stress) * dt * relax
+                                evp = np.clip(evp, -0.01, 0.01)
+                                devp = dee @ evp
+                                bload += (devp @ bee) * det * wts[gp]
+                                inc_stress_delta[:, gp, iel] = dsigma - devp
+                            else:
+                                inc_stress_delta[:, gp, iel] = dsigma
 
                         for r in range(16):
                             gr = g[r]
@@ -409,26 +404,11 @@ def run_simulation(params: dict):
                 if converged or iters >= limit:
                     if not converged:
                         converged_all = False
-                    # Update stresses after increment converges
                     if ii != 1:
                         for iel in active_els:
-                            if etypes[iel] == 1:
-                                e, v = params["e_f"], params["v_f"]
-                            else:
-                                e, v = params["e_e"], params["v_e"]
-                            dee = deemat(e, v)
-                            nodes = g_num[:, iel] - 1
-                            coord = g_coord[:, nodes].T
-                            g = np.array([nf[0, nodes[k // 2]] if k % 2 == 0 else nf[1, nodes[k // 2]] for k in range(16)], dtype=int)
-                            eld = loads[g]
+                            _, _, _, gps = el_data[iel]
                             for gp in range(4):
-                                xi, eta = pts[gp]
-                                der = shape_der_q8(xi, eta)
-                                jac = der @ coord
-                                deriv = np.linalg.solve(jac + 1e-12 * np.eye(2), der)
-                                bee = beemat_q8(deriv)
-                                eps = bee @ eld - evpt[:, gp, iel]
-                                tensor[:, gp, iel] = np.clip(tensor[:, gp, iel] + (dee @ eps), -1e8, 1e8)
+                                tensor[:, gp, iel] += inc_stress_delta[:, gp, iel]
                     break
 
             lift_iters_total += iters
@@ -436,20 +416,18 @@ def run_simulation(params: dict):
             if ii != 1:
                 totd += loads
 
-        max_disp = float(np.max(np.abs(last_disp[1:]))) if neq > 0 else 0.0
         history.append({
             "lift": ii,
             "elements": oldele,
             "added": newele,
             "neq": neq,
             "iters_total": lift_iters_total,
-            "max_inc_disp": max_disp,
+            "max_inc_disp": float(np.max(np.abs(last_disp[1:]))) if neq > 0 else 0.0,
             "converged": bool(converged_all),
         })
 
-    finite_syy = tensor[1, :, :][np.isfinite(tensor[1, :, :])]
-    min_syy = float(np.min(finite_syy)) if finite_syy.size > 0 else 0.0
-    max_totd = float(np.max(np.abs(totd[np.isfinite(totd)]))) if np.any(np.isfinite(totd)) else 0.0
+    min_syy = float(np.min(tensor[1, :, :]))
+    max_totd = float(np.max(np.abs(totd)))
 
     return {
         "g_coord": g_coord,
@@ -475,12 +453,13 @@ with st.form("p69_form"):
     enxe = c3.number_input("enxe", min_value=1, value=8, step=1)
     enye = c4.number_input("enye", min_value=1, value=4, step=1)
 
-    c5, c6, c7, c8, c9 = st.columns(5)
+    c5, c6, c7, c8, c9, c10 = st.columns(6)
     lifts = c5.number_input("lifts", min_value=1, max_value=10, value=3, step=1)
     incs = c6.number_input("incs", min_value=1, value=3, step=1)
     limit = c7.number_input("limit (max iters)", min_value=1, value=500, step=10)
-    tol = c8.number_input("tol", min_value=1e-7, max_value=1e-1, value=1e-3, format="%.6f")
+    tol = c8.number_input("tol", min_value=1e-7, max_value=1e-1, value=1e-2, format="%.6f")
     k0 = c9.number_input("k0", value=1.0, format="%.4f")
+    relax = c10.number_input("relax", min_value=0.05, max_value=1.0, value=0.25, format="%.2f")
 
     st.subheader("2. Foundation Material (Mohr-Coulomb)")
     f1, f2, f3, f4, f5, f6 = st.columns(6)
@@ -531,6 +510,7 @@ if submitted:
             "limit": int(limit),
             "tol": float(tol),
             "k0": float(k0),
+            "relax": float(relax),
             "e_f": float(e_f),
             "v_f": float(v_f),
             "c_f": float(c_f),
@@ -578,10 +558,7 @@ if submitted:
             corner_ids = g_num[[0, 2, 4, 6], iel] - 1
             poly = g_coord[:, corner_ids].T
             poly = np.vstack([poly, poly[0]])
-            if etypes[iel] == 1:
-                color = "#4c78a8"
-            else:
-                color = palette[(int(el_lifts[iel]) - 1) % len(palette)]
+            color = "#4c78a8" if etypes[iel] == 1 else palette[(int(el_lifts[iel]) - 1) % len(palette)]
             ax.plot(poly[:, 0], poly[:, 1], color=color, linewidth=0.9)
         ax.set_xlabel("x")
         ax.set_ylabel("y")
