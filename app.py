@@ -33,37 +33,52 @@ def gauss_quad_2x2():
     return pts, wts
 
 
+# Standard Serendipity Q8 local node order (CCW starting at (-1, -1)):
+# 0: (-1,-1), 1: (0,-1), 2: (1,-1), 3: (1,0), 4: (1,1), 5: (0,1), 6: (-1,1), 7: (-1,0)
+Q8_XI = np.array([-1.0, 0.0, 1.0, 1.0, 1.0, 0.0, -1.0, -1.0], dtype=float)
+Q8_ETA = np.array([-1.0, -1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 0.0], dtype=float)
+
+
 def shape_fun_q8(xi: float, eta: float) -> np.ndarray:
     n = np.zeros(8, dtype=float)
-    n[0] = -0.25 * (1.0 - xi) * (1.0 - eta) * (1.0 + xi + eta)
+    # Corner nodes (even indices)
+    for i in (0, 2, 4, 6):
+        xii, etai = Q8_XI[i], Q8_ETA[i]
+        n[i] = 0.25 * (1.0 + xii * xi) * (1.0 + etai * eta) * (xii * xi + etai * eta - 1.0)
+    # Midside nodes (odd indices)
     n[1] = 0.5 * (1.0 - xi * xi) * (1.0 - eta)
-    n[2] = -0.25 * (1.0 + xi) * (1.0 - eta) * (1.0 - xi + eta)
     n[3] = 0.5 * (1.0 + xi) * (1.0 - eta * eta)
-    n[4] = -0.25 * (1.0 + xi) * (1.0 + eta) * (1.0 - xi - eta)
     n[5] = 0.5 * (1.0 - xi * xi) * (1.0 + eta)
-    n[6] = -0.25 * (1.0 - xi) * (1.0 + eta) * (1.0 + xi - eta)
     n[7] = 0.5 * (1.0 - xi) * (1.0 - eta * eta)
     return n
 
 
 def shape_der_q8(xi: float, eta: float) -> np.ndarray:
+    # Exact derivatives wrt (xi, eta) matching shape_fun_q8 above
     d = np.zeros((2, 8), dtype=float)
-    d[0, 0] = -0.25 * (1.0 - eta) * (2.0 * xi + eta)
+    # Node 0: (-1, -1)
+    d[0, 0] = 0.25 * (1.0 - eta) * (2.0 * xi + eta)
+    d[1, 0] = 0.25 * (1.0 - xi) * (xi + 2.0 * eta)
+    # Node 1: (0, -1)
     d[0, 1] = -xi * (1.0 - eta)
-    d[0, 2] = -0.25 * (1.0 - eta) * (2.0 * xi - eta)
-    d[0, 3] = 0.5 * (1.0 - eta * eta)
-    d[0, 4] = -0.25 * (1.0 + eta) * (2.0 * xi + eta)
-    d[0, 5] = -xi * (1.0 + eta)
-    d[0, 6] = -0.25 * (1.0 + eta) * (2.0 * xi - eta)
-    d[0, 7] = -0.5 * (1.0 - eta * eta)
-
-    d[1, 0] = -0.25 * (1.0 - xi) * (xi + 2.0 * eta)
     d[1, 1] = -0.5 * (1.0 - xi * xi)
-    d[1, 2] = -0.25 * (1.0 + xi) * (-xi + 2.0 * eta)
+    # Node 2: (1, -1)
+    d[0, 2] = 0.25 * (1.0 - eta) * (2.0 * xi - eta)
+    d[1, 2] = 0.25 * (1.0 + xi) * (-xi + 2.0 * eta)
+    # Node 3: (1, 0)
+    d[0, 3] = 0.5 * (1.0 - eta * eta)
     d[1, 3] = -eta * (1.0 + xi)
-    d[1, 4] = -0.25 * (1.0 + xi) * (xi + 2.0 * eta)
+    # Node 4: (1, 1)
+    d[0, 4] = 0.25 * (1.0 + eta) * (2.0 * xi + eta)
+    d[1, 4] = 0.25 * (1.0 + xi) * (xi + 2.0 * eta)
+    # Node 5: (0, 1)
+    d[0, 5] = -xi * (1.0 + eta)
     d[1, 5] = 0.5 * (1.0 - xi * xi)
-    d[1, 6] = -0.25 * (1.0 - xi) * (-xi + 2.0 * eta)
+    # Node 6: (-1, 1)
+    d[0, 6] = 0.25 * (1.0 + eta) * (2.0 * xi - eta)
+    d[1, 6] = 0.25 * (1.0 - xi) * (-xi + 2.0 * eta)
+    # Node 7: (-1, 0)
+    d[0, 7] = -0.5 * (1.0 - eta * eta)
     d[1, 7] = -eta * (1.0 - xi)
     return d
 
@@ -148,29 +163,6 @@ def solve_sparse_safe(k_csr: csr_matrix, rhs: np.ndarray) -> np.ndarray:
     return np.nan_to_num(sol, nan=0.0, posinf=0.0, neginf=0.0)
 
 
-def ensure_ccw_q8(nodes: list, g_coord: np.ndarray) -> list:
-    pts, _ = gauss_quad_2x2()
-    coord = g_coord[:, np.array(nodes, dtype=int) - 1].T
-    dets = [float(np.linalg.det(shape_der_q8(xi, eta) @ coord)) for xi, eta in pts]
-    if min(dets) >= 0.0:
-        return nodes
-    # Try candidate permutations that preserve Q8 corner/midside roles
-    candidates = [
-        [nodes[2], nodes[1], nodes[0], nodes[7], nodes[6], nodes[5], nodes[4], nodes[3]],
-        [nodes[6], nodes[5], nodes[4], nodes[3], nodes[2], nodes[1], nodes[0], nodes[7]],
-        [nodes[0], nodes[7], nodes[6], nodes[5], nodes[4], nodes[3], nodes[2], nodes[1]],
-    ]
-    best_nodes = nodes
-    best_min = min(dets)
-    for cand in candidates:
-        c_coord = g_coord[:, np.array(cand, dtype=int) - 1].T
-        c_dets = [float(np.linalg.det(shape_der_q8(xi, eta) @ c_coord)) for xi, eta in pts]
-        if min(c_dets) > best_min:
-            best_min = min(c_dets)
-            best_nodes = cand
-    return best_nodes
-
-
 def build_grid_p69(params: dict):
     fwidth = params["fwidth"]
     fdepth = params["fdepth"]
@@ -235,7 +227,7 @@ def build_grid_p69(params: dict):
             ]
             if y_mid <= f_top_y + 1e-9:
                 if x_mid <= f_right_x + 1e-9:
-                    elements.append(ensure_ccw_q8(nodes, g_coord))
+                    elements.append(nodes)
                     etypes.append(1)
                     el_lifts.append(1)
             else:
@@ -247,7 +239,7 @@ def build_grid_p69(params: dict):
                 if layer_idx <= active_lifts:
                     x_start_at_layer = toe_x + 2.0 * (layer_idx - 1)
                     if x_start_at_layer - 1e-9 <= x_mid <= f_right_x + 1e-9:
-                        elements.append(ensure_ccw_q8(nodes, g_coord))
+                        elements.append(nodes)
                         etypes.append(2)
                         el_lifts.append(layer_idx + 1)
 
@@ -312,10 +304,10 @@ def run_simulation(params: dict):
             der = shape_der_q8(xi, eta)
             jac = der @ coord
             det_raw = float(np.linalg.det(jac))
-            if det_raw < 0.0:
+            if det_raw <= 0.0:
                 el_neg = True
-            det = max(1e-9, abs(det_raw))
-            deriv = np.linalg.solve(jac + 1e-12 * np.eye(2), der)
+            det = abs(det_raw)
+            deriv = np.linalg.solve(jac, der)
             bee = beemat_q8(deriv)
             gps.append((fun, gc, det, det_raw, bee))
         if el_neg:
@@ -350,7 +342,11 @@ def run_simulation(params: dict):
             eld = np.zeros(16, dtype=float)
 
             for gp, (fun, gc, det, _, bee) in enumerate(gps):
-                if ii == 1 and etypes[iel] == 1:
+                if ii == 1 and etypes[iel] == 1 and not use_plastic:
+                    syy0 = -1.0 * max(0.0, f_top_y - gc[1]) * params["gama_f"]
+                    sxx0 = params["k0"] * syy0
+                    tensor[:, gp, iel] = [sxx0, syy0, 0.0, sxx0]
+                elif ii == 1 and etypes[iel] == 1 and use_plastic:
                     syy0 = -1.0 * max(0.0, f_top_y - gc[1]) * params["gama_f"]
                     sxx0 = params["k0"] * syy0
                     tensor[:, gp, iel] = [sxx0, syy0, 0.0, sxx0]
@@ -460,7 +456,7 @@ def run_simulation(params: dict):
                 if converged or iters >= limit:
                     if not converged:
                         converged_all = False
-                    if not use_plastic:
+                    if not use_plastic and ii != 1:
                         for iel in active_els:
                             e_val, v_val = (
                                 (params["e_f"], params["v_f"]) if etypes[iel] == 1 else (params["e_e"], params["v_e"])
@@ -470,7 +466,7 @@ def run_simulation(params: dict):
                             eld = loads[g]
                             for gp, (_, _, _, _, bee) in enumerate(gps):
                                 tensor[:, gp, iel] += dee @ (bee @ eld)
-                    elif ii != 1:
+                    elif use_plastic and ii != 1:
                         tensor[:, :, active_els] = inc_stress[:, :, active_els]
                     break
 
@@ -529,7 +525,7 @@ def run_simulation(params: dict):
 
 
 st.title("Program 6.9 — Embankment FEM (Elastic Check)")
-st.write("Negative Jacobian element count နှင့် Lift 1 uy range ကို ထပ်စစ်နိုင်သော version ဖြစ်ပါတယ်။")
+st.write("Exact Serendipity Q8 shape derivatives နှင့် Lift 1 geostatic elastic check ဖြစ်ပါတယ်။")
 
 with st.form("p69_form"):
     st.subheader("1. Mesh & Solver Controls")
@@ -582,7 +578,7 @@ with st.form("p69_form"):
     fix_bottom = b1.checkbox("Fix bottom edge (ux=uy=0)", value=True)
     fix_sides = b2.checkbox("Fix left/right edges (ux=0)", value=True)
     use_plastic = b3.checkbox("Enable viscoplastic loop", value=False)
-    include_lift1_disp = b4.checkbox("Include Lift 1 in totd", value=True)
+    include_lift1_disp = b4.checkbox("Include Lift 1 in totd", value=False)
     vec_scale = b5.number_input("Vector arrow scale", min_value=0.1, max_value=5.0, value=1.0, format="%.2f")
     submitted = st.form_submit_button("Run Elastic Check", type="primary")
 
