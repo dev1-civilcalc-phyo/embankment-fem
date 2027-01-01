@@ -5,7 +5,7 @@ import streamlit as st
 from scipy.sparse import csr_matrix, eye, lil_matrix
 from scipy.sparse.linalg import spsolve
 
-st.set_page_config(page_title="Program 6.9 - Embankment FEM (With Slope)", layout="wide")
+st.set_page_config(page_title="Program 6.9 - Embankment FEM (FoS & Failure)", layout="wide")
 
 
 def deemat(e: float, v: float) -> np.ndarray:
@@ -255,7 +255,6 @@ def build_grid_p69_sloped(params: dict):
 
     elements, etypes, el_lifts, plot_polys = [], [], [], []
 
-    # 1. Foundation elements (standard Q8)
     f_ny_cell = len(fdepth) - 1
     for j in range(f_ny_cell):
         for i in range(nx_cell):
@@ -276,7 +275,6 @@ def build_grid_p69_sloped(params: dict):
             c_ids = [nodes[0] - 1, nodes[2] - 1, nodes[4] - 1, nodes[6] - 1]
             plot_polys.append(g_coord[:, c_ids].T)
 
-    # 2. Embankment lifts with 2:1 slope (CCW corners + exact midside nodes)
     for k in range(1, active_lifts + 1):
         y0 = float(e_y_levels[k - 1])
         y1 = float(e_y_levels[k])
@@ -326,6 +324,16 @@ def build_grid_p69_sloped(params: dict):
     return g_coord, g_num, np.array(etypes, dtype=int), np.array(el_lifts, dtype=int), f_top_y, plot_polys
 
 
+def apply_srf(params: dict, srf: float) -> dict:
+    p = dict(params)
+    srf_eff = max(0.05, float(srf))
+    p["c_f"] = float(params["c_f"]) / srf_eff
+    p["c_e"] = float(params["c_e"]) / srf_eff
+    p["phi_f"] = math.degrees(math.atan(math.tan(math.radians(float(params["phi_f"]))) / srf_eff))
+    p["phi_e"] = math.degrees(math.atan(math.tan(math.radians(float(params["phi_e"]))) / srf_eff))
+    return p
+
+
 def run_simulation(params: dict):
     g_coord, g_num, etypes, el_lifts, f_top_y, plot_polys = build_grid_p69_sloped(params)
     nn_total = g_coord.shape[1]
@@ -356,6 +364,7 @@ def run_simulation(params: dict):
     pts, wts = gauss_quad_2x2()
     tensor = np.zeros((4, 4, nels), dtype=float)
     totd = np.zeros(neq + 1, dtype=float)
+    last_lift_disp = np.zeros(neq + 1, dtype=float)
     history = []
     lift1_uy_range = (0.0, 0.0)
     last_loads = np.zeros(neq + 1, dtype=float)
@@ -460,6 +469,7 @@ def run_simulation(params: dict):
         converged_all = True
         max_res_rel = 0.0
         lift_disp_delta = 0.0
+        lift_acc = np.zeros(neq + 1, dtype=float)
 
         for _ in range(incs):
             iters = 0
@@ -511,6 +521,7 @@ def run_simulation(params: dict):
                             eps_el = bee @ eld - evpt[:, gp, iel]
                             sigma_inc = dee @ eps_el
                             stress = tensor[:, gp, iel] if ii == 1 else (tensor[:, gp, iel] + sigma_inc)
+                            stress = np.nan_to_num(stress, nan=0.0, posinf=0.0, neginf=0.0)
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
 
@@ -524,7 +535,7 @@ def run_simulation(params: dict):
                                 bload += (devp @ bee) * det * wts[gp]
                                 stress = stress - devp
 
-                            inc_stress[:, gp, iel] = stress
+                            inc_stress[:, gp, iel] = np.nan_to_num(stress, nan=0.0, posinf=0.0, neginf=0.0)
 
                         for r in range(16):
                             gr = g[r]
@@ -550,6 +561,7 @@ def run_simulation(params: dict):
 
             lift_iters_total += iters
             last_loads = loads.copy()
+            lift_acc += loads
             if ii == 1:
                 uy_vals = [loads[nf[1, j]] for j in range(nn_total) if active_node_mask[j] and nf[1, j] != 0]
                 if uy_vals:
@@ -558,6 +570,7 @@ def run_simulation(params: dict):
                 totd += loads
                 lift_disp_delta += float(np.max(np.abs(loads[1:]))) if neq > 0 else 0.0
 
+        last_lift_disp = lift_acc.copy()
         history.append({
             "lift": ii,
             "elements": oldele,
@@ -572,15 +585,21 @@ def run_simulation(params: dict):
             "converged": bool(converged_all),
         })
 
-    disp_xy = np.zeros((2, nn_total), dtype=float)
-    for j in range(nn_total):
-        gx, gy = nf[0, j], nf[1, j]
-        if gx != 0:
-            disp_xy[0, j] = totd[gx]
-        if gy != 0:
-            disp_xy[1, j] = totd[gy]
+    def map_dof_vec(vec: np.ndarray) -> np.ndarray:
+        out = np.zeros((2, nn_total), dtype=float)
+        for j in range(nn_total):
+            gx, gy = nf[0, j], nf[1, j]
+            if gx != 0:
+                out[0, j] = vec[gx]
+            if gy != 0:
+                out[1, j] = vec[gy]
+        return out
 
+    disp_xy = map_dof_vec(totd)
+    inc_disp_xy = map_dof_vec(last_lift_disp)
     active_uy = disp_xy[1, active_node_mask]
+    first_failed_lift = next((row["lift"] for row in history if not row["converged"]), None)
+
     return {
         "g_coord": g_coord,
         "g_num": g_num,
@@ -590,8 +609,11 @@ def run_simulation(params: dict):
         "tensor": tensor,
         "totd": totd,
         "disp_xy": disp_xy,
+        "inc_disp_xy": inc_disp_xy,
         "active_node_mask": active_node_mask,
         "history": history,
+        "all_converged": all(row["converged"] for row in history),
+        "first_failed_lift": first_failed_lift,
         "neg_det_indices": neg_det_indices,
         "lift1_uy_range": lift1_uy_range,
         "min_det_raw": min_det_raw,
@@ -603,8 +625,25 @@ def run_simulation(params: dict):
     }
 
 
-st.title("Program 6.9 — Embankment FEM (CCW Slope Fixed)")
-st.write("2:1 slope Q8 element တွေရဲ့ corner/midside ordering ကို CCW မှန်အောင် ပြင်ဆင်ပြီး ဖြစ်ပါတယ်။")
+def run_fos_sweep(base_params: dict, srf_values: list):
+    rows = []
+    for srf in srf_values:
+        p = apply_srf(base_params, srf)
+        res = run_simulation(p)
+        rows.append({
+            "SRF": round(float(srf), 3),
+            "c_f_eff": round(p["c_f"], 2),
+            "phi_f_eff": round(p["phi_f"], 2),
+            "all_converged": res["all_converged"],
+            "first_failed_lift": res["first_failed_lift"] if res["first_failed_lift"] is not None else "-",
+            "max_totd": res["max_totd"],
+            "min_uy": res["min_uy"],
+        })
+    return rows
+
+
+st.title("Program 6.9 — Embankment FEM (FoS & Failure Experiment)")
+st.write("`c_f / phi_f` လျှော့ချခြင်း (SRF sweep) နှင့် Figure 6.40 ပုံစံ failure mechanism vectors ကို စစ်ဆေးနိုင်ပါတယ်။")
 
 with st.form("p69_form"):
     st.subheader("1. Mesh & Solver Controls")
@@ -653,18 +692,23 @@ with st.form("p69_form"):
     )
     edepth_txt = st.text_input("edepth (enye + 1 values)", value="10.0 11.0 12.0 13.0 14.0")
 
-    st.subheader("5. Boundary Conditions & Checks")
+    st.subheader("5. Boundary Conditions, FoS Sweep & Plot")
     b1, b2, b3, b4, b5 = st.columns(5)
     fix_bottom = b1.checkbox("Fix bottom edge (ux=uy=0)", value=True)
     fix_sides = b2.checkbox("Fix left/right edges (ux=0)", value=True)
     use_plastic = b3.checkbox("Enable viscoplastic loop", value=True)
     include_lift1_disp = b4.checkbox("Include Lift 1 in totd", value=False)
-    vec_scale = b5.number_input("Vector arrow scale", min_value=0.1, max_value=5.0, value=1.0, format="%.2f")
+    srf = b5.number_input("SRF (FoS divisor)", min_value=0.2, max_value=5.0, value=1.0, step=0.1, format="%.2f")
+
+    p1, p2, p3 = st.columns(3)
+    vec_mode = p1.selectbox("Vector display", ["Last Lift Incremental (Failure)", "Cumulative (totd)"])
+    vec_scale = p2.number_input("Vector arrow scale", min_value=0.1, max_value=5.0, value=1.0, format="%.2f")
+    run_sweep = p3.checkbox("Run SRF sweep (0.6 to 2.2)", value=True)
     submitted = st.form_submit_button("Run Simulation", type="primary")
 
 if submitted:
     try:
-        params = {
+        base_params = {
             "fnxe": int(fnxe),
             "fnye": int(fnye),
             "enxe": int(enxe),
@@ -698,17 +742,19 @@ if submitted:
             "include_lift1_disp": bool(include_lift1_disp),
         }
 
+        eff_params = apply_srf(base_params, float(srf))
         with st.spinner("Running FEM simulation..."):
-            res = run_simulation(params)
+            res = run_simulation(eff_params)
 
         st.subheader("Lift Convergence & Residual Summary")
         st.dataframe(res["history"], use_container_width=True)
 
         neg_info = ", ".join(map(str, res["neg_det_indices"])) if res["neg_det_indices"] else "none"
+        fail_msg = "All lifts converged" if res["all_converged"] else f"Non-converged starting at Lift {res['first_failed_lift']}"
         summary_text = "\n".join([
-            f"Mode: {'Viscoplastic' if use_plastic else 'Elastic Stage Check'}",
+            f"Mode: {'Viscoplastic' if use_plastic else 'Elastic Stage Check'} | SRF={float(srf):.2f} | Status: {fail_msg}",
+            f"Effective c_f / phi_f: {eff_params['c_f']:.2f} kPa / {eff_params['phi_f']:.2f} deg",
             f"Total active elements: {res['g_num'].shape[1]} (negative det(J) elements: {len(res['neg_det_indices'])} [{neg_info}])",
-            f"Total generated nodes: {res['g_coord'].shape[1]}",
             f"Min raw Jacobian det(J): {res['min_det_raw']:.6e}",
             f"Lift 1 uy range (min / max): {res['lift1_uy_range'][0]:.6e} / {res['lift1_uy_range'][1]:.6e}",
             f"Max cumulative displacement norm (|totd|): {res['max_totd']:.6e}",
@@ -730,15 +776,15 @@ if submitted:
             color = "#4c78a8" if etypes[iel] == 1 else palette[(int(el_lifts[iel]) - 1) % len(palette)]
             ax.plot(closed[:, 0], closed[:, 1], color=color, linewidth=0.9)
 
-        disp_xy = res["disp_xy"]
+        vec_xy = res["inc_disp_xy"] if vec_mode.startswith("Last Lift") else res["disp_xy"]
         mask = res["active_node_mask"]
-        mag = np.hypot(disp_xy[0, mask], disp_xy[1, mask])
+        mag = np.hypot(vec_xy[0, mask], vec_xy[1, mask])
         max_mag = float(np.max(mag)) if mag.size > 0 else 0.0
         if max_mag > 0:
-            norm_u = np.zeros_like(disp_xy[0])
-            norm_v = np.zeros_like(disp_xy[1])
-            norm_u[mask] = (disp_xy[0, mask] / max_mag) * 1.4 * float(vec_scale)
-            norm_v[mask] = (disp_xy[1, mask] / max_mag) * 1.4 * float(vec_scale)
+            norm_u = np.zeros_like(vec_xy[0])
+            norm_v = np.zeros_like(vec_xy[1])
+            norm_u[mask] = (vec_xy[0, mask] / max_mag) * 1.4 * float(vec_scale)
+            norm_v[mask] = (vec_xy[1, mask] / max_mag) * 1.4 * float(vec_scale)
             ax.quiver(
                 g_coord[0, mask],
                 g_coord[1, mask],
@@ -753,11 +799,29 @@ if submitted:
 
         ax.set_xlabel("x (m)")
         ax.set_ylabel("y (m)")
-        ax.set_title("Generated Q8 Mesh with 2:1 Slope & Normalized Displacement Vectors")
+        ax.set_title(f"{vec_mode} Vectors (SRF={float(srf):.2f})")
         ax.set_aspect("equal", adjustable="box")
         st.pyplot(fig)
 
+        if run_sweep and use_plastic:
+            st.subheader("SRF / FoS Failure Sweep")
+            srf_grid = [0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2]
+            with st.spinner("Running SRF sweep..."):
+                sweep_rows = run_fos_sweep(base_params, srf_grid)
+            st.dataframe(sweep_rows, use_container_width=True)
+
+            fig_s, ax_s = plt.subplots(figsize=(8.0, 3.6))
+            xs = [r["SRF"] for r in sweep_rows]
+            ys = [r["max_totd"] for r in sweep_rows]
+            ax_s.plot(xs, ys, marker="o", color="#b279a2")
+            ax_s.set_xlabel("SRF (c / c_eff, tan(phi) / tan(phi_eff))")
+            ax_s.set_ylabel("Max |totd| (m)")
+            ax_s.set_title("Displacement vs SRF (Failure Onset Check)")
+            ax_s.grid(True, linestyle="--", alpha=0.4)
+            st.pyplot(fig_s)
+
         buf = io.StringIO()
+        buf.write(summary_text + "\n")
         for row in res["history"]:
             buf.write(
                 f"Lift {row['lift']}: elements={row['elements']}, added={row['added']}, "
@@ -765,7 +829,7 @@ if submitted:
                 f"sym_err={row['sym_err']:.2e}, rel_res={row['rel_res']:.2e}, "
                 f"lift_disp_delta={row['lift_disp_delta']:.4e}, converged={row['converged']}\n"
             )
-        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="slope_ccw_fixed.res", mime="text/plain")
+        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="fos_failure.res", mime="text/plain")
 
     except Exception as exc:
         st.error(str(exc))
