@@ -9,7 +9,7 @@ st.set_page_config(page_title="Program 6.9 - Embankment FEM", layout="wide")
 
 
 def deemat(e: float, v: float) -> np.ndarray:
-    v_eff = min(float(v), 0.485)
+    v_eff = min(float(v), 0.49)
     denom = max(1e-6, (1.0 + v_eff) * (1.0 - 2.0 * v_eff))
     c = e / denom
     dee = np.zeros((4, 4), dtype=float)
@@ -148,7 +148,8 @@ def solve_sparse_safe(k_csr, rhs: np.ndarray) -> np.ndarray:
     return np.nan_to_num(sol, nan=0.0, posinf=0.0, neginf=0.0)
 
 
-def build_grid(params: dict):
+def build_grid_p69(params: dict):
+    """Build Q8 foundation + 2:1 sloped layered embankment matching Fig. 6.37/6.38."""
     fwidth = params["fwidth"]
     fdepth = params["fdepth"]
     ewidth = params["ewidth"]
@@ -158,7 +159,8 @@ def build_grid(params: dict):
 
     e_thick = np.diff(edepth)
     e_thick = np.where(e_thick <= 0, 1.0, e_thick)
-    e_y_levels = float(fdepth[-1]) + np.concatenate([[0.0], np.cumsum(e_thick)])
+    f_top_y = float(fdepth[-1])
+    e_y_levels = f_top_y + np.concatenate([[0.0], np.cumsum(e_thick)])
 
     x_coords = np.array(sorted(set(list(fwidth) + [float(w) for w in ewidth if w > fwidth[-1]])), dtype=float)
     y_coords = np.concatenate([fdepth, e_y_levels[1:]])
@@ -189,10 +191,8 @@ def build_grid(params: dict):
             nid += 1
     g_coord = np.array(coords, dtype=float).T
 
-    f_top_y = float(fdepth[-1])
     f_right_x = float(fwidth[-1])
-    slope_dx = float(ewidth[-1] - ewidth[0])
-    total_e_h = max(1e-9, float(np.sum(e_thick)))
+    toe_x = float(ewidth[0])  # 20.0 m in Fig. 6.37
     active_lifts = min(lifts, enye)
 
     elements, etypes, el_lifts = [], [], []
@@ -217,16 +217,15 @@ def build_grid(params: dict):
                     etypes.append(1)
                     el_lifts.append(1)
             else:
-                rel_y = y_mid - f_top_y
                 layer_idx = 1
                 for k in range(1, len(e_y_levels)):
                     if e_y_levels[k - 1] - 1e-9 <= y_mid <= e_y_levels[k] + 1e-9:
                         layer_idx = k
                         break
                 if layer_idx <= active_lifts:
-                    frac_y = min(1.0, rel_y / total_e_h)
-                    max_x_at_y = ewidth[0] + slope_dx * (1.0 - 0.5 * frac_y)
-                    if x_mid <= max(f_right_x, max_x_at_y) + 1e-9:
+                    # 2:1 slope (2H:1V): crest advances inward by 2*(layer_idx - 1) from toe_x
+                    x_start_at_layer = toe_x + 2.0 * (layer_idx - 1)
+                    if x_start_at_layer - 1e-9 <= x_mid <= f_right_x + 1e-9:
                         elements.append(nodes)
                         etypes.append(2)
                         el_lifts.append(layer_idx + 1)
@@ -236,7 +235,7 @@ def build_grid(params: dict):
 
 
 def run_simulation(params: dict):
-    g_coord, g_num, etypes, el_lifts, f_top_y = build_grid(params)
+    g_coord, g_num, etypes, el_lifts, f_top_y = build_grid_p69(params)
     nn_total = g_coord.shape[1]
     nels = g_num.shape[1]
     if nels == 0:
@@ -263,14 +262,13 @@ def run_simulation(params: dict):
     tensor = np.zeros((4, 4, nels), dtype=float)
     totd = np.zeros(neq + 1, dtype=float)
     history = []
+    last_loads = np.zeros(neq + 1, dtype=float)
 
     lifts = params["lifts"]
     incs = max(1, params["incs"])
     limit = max(1, params["limit"])
     tol = max(1e-12, params["tol"])
-    relax = float(params["relax"])
 
-    # Precompute element matrices/derivatives
     el_data = []
     for iel in range(nels):
         nodes = g_num[:, iel] - 1
@@ -336,14 +334,13 @@ def run_simulation(params: dict):
         k_csr = k_mat.tocsr()
         gravlo_inc = gravlo / incs
         lift_iters_total = 0
-        last_disp = np.zeros(neq + 1, dtype=float)
         converged_all = True
 
         for _ in range(incs):
             iters = 0
             oldis = np.zeros(neq + 1, dtype=float)
             bdylds = np.zeros(neq + 1, dtype=float)
-            inc_stress_delta = np.zeros((4, 4, nels), dtype=float)
+            evpt = np.zeros((4, 4, nels), dtype=float)
 
             while True:
                 iters += 1
@@ -351,7 +348,7 @@ def run_simulation(params: dict):
                 loads[1:] = solve_sparse_safe(k_csr, (gravlo_inc + bdylds)[1:])
 
                 diff = float(np.max(np.abs(loads[1:] - oldis[1:])))
-                denom = max(1e-9, float(np.max(np.abs(loads[1:]))))
+                denom = max(1e-12, float(np.max(np.abs(loads[1:]))))
                 converged = (iters > 1) and (diff / denom <= tol)
                 if not params["use_plastic"]:
                     converged = True
@@ -371,7 +368,7 @@ def run_simulation(params: dict):
                             )
                         snph = math.sin(math.radians(phi))
                         dt = 4.0 * (1.0 + v) * (1.0 - 2.0 * v) / max(1.0, e * (1.0 - 2.0 * v + snph * snph))
-                        dt = min(dt, 0.002)
+                        dt = min(dt, 0.001)
                         dee = deemat(e, v)
 
                         _, _, g, gps = el_data[iel]
@@ -379,22 +376,18 @@ def run_simulation(params: dict):
                         bload = np.zeros(16, dtype=float)
 
                         for gp, (_, _, det, bee) in enumerate(gps):
-                            dsigma = dee @ (bee @ eld)
-                            trial_stress = tensor[:, gp, iel] + (0.0 if ii == 1 else dsigma)
-                            sigm, dsbar, lode_theta = invar(trial_stress)
+                            eps_el = bee @ eld - evpt[:, gp, iel]
+                            sigma_inc = dee @ eps_el
+                            stress = tensor[:, gp, iel] if ii == 1 else (tensor[:, gp, iel] + sigma_inc)
+                            sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
-
                             if f > 0.0:
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
-                                m1, m2, m3 = formm(trial_stress)
+                                m1, m2, m3 = formm(stress)
                                 flow = f * (m1 * dq1 + m2 * dq2 + m3 * dq3)
-                                evp = (flow @ trial_stress) * dt * relax
-                                evp = np.clip(evp, -0.01, 0.01)
-                                devp = dee @ evp
-                                bload += (devp @ bee) * det * wts[gp]
-                                inc_stress_delta[:, gp, iel] = dsigma - devp
-                            else:
-                                inc_stress_delta[:, gp, iel] = dsigma
+                                evp = np.clip((flow @ stress) * dt, -1e-3, 1e-3)
+                                evpt[:, gp, iel] += evp
+                                bload += ((dee @ evp) @ bee) * det * wts[gp]
 
                         for r in range(16):
                             gr = g[r]
@@ -406,13 +399,20 @@ def run_simulation(params: dict):
                         converged_all = False
                     if ii != 1:
                         for iel in active_els:
-                            _, _, _, gps = el_data[iel]
-                            for gp in range(4):
-                                tensor[:, gp, iel] += inc_stress_delta[:, gp, iel]
+                            if etypes[iel] == 1:
+                                e, v = params["e_f"], params["v_f"]
+                            else:
+                                e, v = params["e_e"], params["v_e"]
+                            dee = deemat(e, v)
+                            _, _, g, gps = el_data[iel]
+                            eld = loads[g]
+                            for gp, (_, _, _, bee) in enumerate(gps):
+                                eps_el = bee @ eld - evpt[:, gp, iel]
+                                tensor[:, gp, iel] += dee @ eps_el
                     break
 
             lift_iters_total += iters
-            last_disp = loads.copy()
+            last_loads = loads.copy()
             if ii != 1:
                 totd += loads
 
@@ -422,12 +422,18 @@ def run_simulation(params: dict):
             "added": newele,
             "neq": neq,
             "iters_total": lift_iters_total,
-            "max_inc_disp": float(np.max(np.abs(last_disp[1:]))) if neq > 0 else 0.0,
+            "max_inc_disp": float(np.max(np.abs(last_loads[1:]))) if neq > 0 else 0.0,
             "converged": bool(converged_all),
         })
 
-    min_syy = float(np.min(tensor[1, :, :]))
-    max_totd = float(np.max(np.abs(totd)))
+    # Map nodal displacements for vector plot
+    disp_xy = np.zeros((2, nn_total), dtype=float)
+    for j in range(nn_total):
+        gx, gy = nf[0, j], nf[1, j]
+        if gx != 0:
+            disp_xy[0, j] = totd[gx]
+        if gy != 0:
+            disp_xy[1, j] = totd[gy]
 
     return {
         "g_coord": g_coord,
@@ -436,9 +442,10 @@ def run_simulation(params: dict):
         "el_lifts": el_lifts,
         "tensor": tensor,
         "totd": totd,
+        "disp_xy": disp_xy,
         "history": history,
-        "max_totd": max_totd,
-        "min_syy": min_syy,
+        "max_totd": float(np.max(np.abs(totd))),
+        "min_syy": float(np.min(tensor[1, :, :])),
     }
 
 
@@ -453,18 +460,17 @@ with st.form("p69_form"):
     enxe = c3.number_input("enxe", min_value=1, value=8, step=1)
     enye = c4.number_input("enye", min_value=1, value=4, step=1)
 
-    c5, c6, c7, c8, c9, c10 = st.columns(6)
-    lifts = c5.number_input("lifts", min_value=1, max_value=10, value=3, step=1)
+    c5, c6, c7, c8, c9 = st.columns(5)
+    lifts = c5.number_input("lifts", min_value=1, max_value=10, value=5, step=1)
     incs = c6.number_input("incs", min_value=1, value=3, step=1)
     limit = c7.number_input("limit (max iters)", min_value=1, value=500, step=10)
-    tol = c8.number_input("tol", min_value=1e-7, max_value=1e-1, value=1e-2, format="%.6f")
+    tol = c8.number_input("tol", min_value=1e-7, max_value=1e-1, value=1e-3, format="%.6f")
     k0 = c9.number_input("k0", value=1.0, format="%.4f")
-    relax = c10.number_input("relax", min_value=0.05, max_value=1.0, value=0.25, format="%.2f")
 
     st.subheader("2. Foundation Material (Mohr-Coulomb)")
     f1, f2, f3, f4, f5, f6 = st.columns(6)
     e_f = f1.number_input("E_f", value=1.0e5, format="%.1f")
-    v_f = f2.number_input("v_f", min_value=0.0, max_value=0.49, value=0.45, format="%.3f")
+    v_f = f2.number_input("v_f", min_value=0.0, max_value=0.49, value=0.49, format="%.3f")
     c_f = f3.number_input("c_f", min_value=0.0, value=14.0, format="%.2f")
     phi_f = f4.number_input("phi_f (deg)", min_value=0.0, value=0.0, format="%.2f")
     psi_f = f5.number_input("psi_f (deg)", min_value=0.0, value=0.0, format="%.2f")
@@ -473,7 +479,7 @@ with st.form("p69_form"):
     st.subheader("3. Embankment Material (Mohr-Coulomb)")
     m1, m2, m3, m4, m5, m6 = st.columns(6)
     e_e = m1.number_input("E_e", value=1.0e5, format="%.1f")
-    v_e = m2.number_input("v_e", min_value=0.0, max_value=0.49, value=0.45, format="%.3f")
+    v_e = m2.number_input("v_e", min_value=0.0, max_value=0.49, value=0.49, format="%.3f")
     c_e = m3.number_input("c_e", min_value=0.0, value=14.0, format="%.2f")
     phi_e = m4.number_input("phi_e (deg)", min_value=0.0, value=0.0, format="%.2f")
     psi_e = m5.number_input("psi_e (deg)", min_value=0.0, value=0.0, format="%.2f")
@@ -510,7 +516,6 @@ if submitted:
             "limit": int(limit),
             "tol": float(tol),
             "k0": float(k0),
-            "relax": float(relax),
             "e_f": float(e_f),
             "v_f": float(v_f),
             "c_f": float(c_f),
@@ -548,7 +553,7 @@ if submitted:
 
         import matplotlib.pyplot as plt
 
-        fig, ax = plt.subplots(figsize=(9, 4.5))
+        fig, ax = plt.subplots(figsize=(9.5, 4.8))
         g_coord = res["g_coord"]
         g_num = res["g_num"]
         etypes = res["etypes"]
@@ -560,9 +565,15 @@ if submitted:
             poly = np.vstack([poly, poly[0]])
             color = "#4c78a8" if etypes[iel] == 1 else palette[(int(el_lifts[iel]) - 1) % len(palette)]
             ax.plot(poly[:, 0], poly[:, 1], color=color, linewidth=0.9)
-        ax.set_xlabel("x")
-        ax.set_ylabel("y")
-        ax.set_title("Generated Q8 Element Mesh (Foundation & Lift Layers)")
+
+        disp_xy = res["disp_xy"]
+        mag = np.hypot(disp_xy[0], disp_xy[1])
+        if np.max(mag) > 0:
+            ax.quiver(g_coord[0], g_coord[1], disp_xy[0], disp_xy[1], color="#222222", angles="xy", scale_units="xy", width=0.002)
+
+        ax.set_xlabel("x (m)")
+        ax.set_ylabel("y (m)")
+        ax.set_title("Generated Q8 Mesh & Cumulative Displacement Vectors (Fig. 6.37 / 6.40 style)")
         ax.set_aspect("equal", adjustable="box")
         st.pyplot(fig)
 
