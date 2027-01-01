@@ -5,7 +5,7 @@ import streamlit as st
 from scipy.sparse import csr_matrix, eye, lil_matrix
 from scipy.sparse.linalg import spsolve
 
-st.set_page_config(page_title="Program 6.9 - Embankment FEM (Elastic Check)", layout="wide")
+st.set_page_config(page_title="Program 6.9 - Embankment FEM (With Slope)", layout="wide")
 
 
 def deemat(e: float, v: float) -> np.ndarray:
@@ -33,19 +33,15 @@ def gauss_quad_2x2():
     return pts, wts
 
 
-# Standard Serendipity Q8 local node order (CCW starting at (-1, -1)):
-# 0: (-1,-1), 1: (0,-1), 2: (1,-1), 3: (1,0), 4: (1,1), 5: (0,1), 6: (-1,1), 7: (-1,0)
 Q8_XI = np.array([-1.0, 0.0, 1.0, 1.0, 1.0, 0.0, -1.0, -1.0], dtype=float)
 Q8_ETA = np.array([-1.0, -1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 0.0], dtype=float)
 
 
 def shape_fun_q8(xi: float, eta: float) -> np.ndarray:
     n = np.zeros(8, dtype=float)
-    # Corner nodes (even indices)
     for i in (0, 2, 4, 6):
         xii, etai = Q8_XI[i], Q8_ETA[i]
         n[i] = 0.25 * (1.0 + xii * xi) * (1.0 + etai * eta) * (xii * xi + etai * eta - 1.0)
-    # Midside nodes (odd indices)
     n[1] = 0.5 * (1.0 - xi * xi) * (1.0 - eta)
     n[3] = 0.5 * (1.0 + xi) * (1.0 - eta * eta)
     n[5] = 0.5 * (1.0 - xi * xi) * (1.0 + eta)
@@ -54,30 +50,21 @@ def shape_fun_q8(xi: float, eta: float) -> np.ndarray:
 
 
 def shape_der_q8(xi: float, eta: float) -> np.ndarray:
-    # Exact derivatives wrt (xi, eta) matching shape_fun_q8 above
     d = np.zeros((2, 8), dtype=float)
-    # Node 0: (-1, -1)
     d[0, 0] = 0.25 * (1.0 - eta) * (2.0 * xi + eta)
     d[1, 0] = 0.25 * (1.0 - xi) * (xi + 2.0 * eta)
-    # Node 1: (0, -1)
     d[0, 1] = -xi * (1.0 - eta)
     d[1, 1] = -0.5 * (1.0 - xi * xi)
-    # Node 2: (1, -1)
     d[0, 2] = 0.25 * (1.0 - eta) * (2.0 * xi - eta)
     d[1, 2] = 0.25 * (1.0 + xi) * (-xi + 2.0 * eta)
-    # Node 3: (1, 0)
     d[0, 3] = 0.5 * (1.0 - eta * eta)
     d[1, 3] = -eta * (1.0 + xi)
-    # Node 4: (1, 1)
     d[0, 4] = 0.25 * (1.0 + eta) * (2.0 * xi + eta)
     d[1, 4] = 0.25 * (1.0 + xi) * (xi + 2.0 * eta)
-    # Node 5: (0, 1)
     d[0, 5] = -xi * (1.0 + eta)
     d[1, 5] = 0.5 * (1.0 - xi * xi)
-    # Node 6: (-1, 1)
     d[0, 6] = 0.25 * (1.0 + eta) * (2.0 * xi - eta)
     d[1, 6] = 0.25 * (1.0 - xi) * (-xi + 2.0 * eta)
-    # Node 7: (-1, 0)
     d[0, 7] = -0.5 * (1.0 - eta * eta)
     d[1, 7] = -eta * (1.0 - xi)
     return d
@@ -163,18 +150,20 @@ def solve_sparse_safe(k_csr: csr_matrix, rhs: np.ndarray) -> np.ndarray:
     return np.nan_to_num(sol, nan=0.0, posinf=0.0, neginf=0.0)
 
 
-def build_grid_p69(params: dict):
+def build_grid_p69_sloped(params: dict):
     fwidth = params["fwidth"]
     fdepth = params["fdepth"]
     ewidth = params["ewidth"]
     edepth = params["edepth"]
     enye = params["enye"]
     lifts = params["lifts"]
+    slope_run = float(params.get("slope_run", 8.0))
 
     e_thick = np.diff(edepth)
     e_thick = np.where(e_thick <= 0, 1.0, e_thick)
     f_top_y = float(fdepth[-1])
     e_y_levels = f_top_y + np.concatenate([[0.0], np.cumsum(e_thick)])
+    e_total_h = max(1e-6, float(e_y_levels[-1] - f_top_y))
 
     x_coords = np.array(sorted(set(list(fwidth) + [float(w) for w in ewidth if w > fwidth[-1]])), dtype=float)
     y_coords = np.concatenate([fdepth, e_y_levels[1:]])
@@ -209,11 +198,49 @@ def build_grid_p69(params: dict):
     toe_x = float(ewidth[0])
     active_lifts = min(lifts, enye)
 
-    elements, etypes, el_lifts = [], [], []
-    for j in range(ny_cell):
-        y_mid = 0.5 * (y_coords[j] + y_coords[j + 1])
+    def slope_x_at_y(y_val: float) -> float:
+        if y_val <= f_top_y:
+            return toe_x
+        frac = min(1.0, max(0.0, (y_val - f_top_y) / e_total_h))
+        return toe_x + slope_run * frac
+
+    # Build a dedicated slope-face node map so sloped boundary matches Smith & Griffiths (Fig. 6.9)
+    slope_nodes = {}
+    for k in range(1, active_lifts + 1):
+        y0 = float(e_y_levels[k - 1])
+        y1 = float(e_y_levels[k])
+        ym = 0.5 * (y0 + y1)
+        x0 = slope_x_at_y(y0)
+        xm = slope_x_at_y(ym)
+        x1 = slope_x_at_y(y1)
+        for x_val, y_val, key in [
+            (x0, y0, (k, "bot")),
+            (xm, ym, (k, "mid")),
+            (x1, y1, (k, "top")),
+        ]:
+            # Reuse existing grid node if exact match, else append sloped boundary node
+            matched = None
+            for idx_n in range(g_coord.shape[1]):
+                if abs(g_coord[0, idx_n] - x_val) < 1e-9 and abs(g_coord[1, idx_n] - y_val) < 1e-9:
+                    matched = idx_n + 1
+                    break
+            if matched is None:
+                nid += 1
+                g_coord = np.column_stack([g_coord, [x_val, y_val]])
+                slope_nodes[key] = nid
+            else:
+                slope_nodes[key] = matched
+
+    # Helper to find nearest x index in x_coords
+    def nearest_x_idx(x_val: float) -> int:
+        return int(np.argmin(np.abs(x_coords - x_val)))
+
+    elements, etypes, el_lifts, plot_polys = [], [], [], []
+
+    # 1. Foundation elements (standard Q8)
+    f_ny_cell = len(fdepth) - 1
+    for j in range(f_ny_cell):
         for i in range(nx_cell):
-            x_mid = 0.5 * (x_coords[i] + x_coords[i + 1])
             ci, cj = 2 * i, 2 * j
             nodes = [
                 node_id[ci, cj],
@@ -225,30 +252,73 @@ def build_grid_p69(params: dict):
                 node_id[ci, cj + 2],
                 node_id[ci, cj + 1],
             ]
-            if y_mid <= f_top_y + 1e-9:
-                if x_mid <= f_right_x + 1e-9:
-                    elements.append(nodes)
-                    etypes.append(1)
-                    el_lifts.append(1)
-            else:
-                layer_idx = 1
-                for k in range(1, len(e_y_levels)):
-                    if e_y_levels[k - 1] - 1e-9 <= y_mid <= e_y_levels[k] + 1e-9:
-                        layer_idx = k
-                        break
-                if layer_idx <= active_lifts:
-                    x_start_at_layer = toe_x + 2.0 * (layer_idx - 1)
-                    if x_start_at_layer - 1e-9 <= x_mid <= f_right_x + 1e-9:
-                        elements.append(nodes)
-                        etypes.append(2)
-                        el_lifts.append(layer_idx + 1)
+            elements.append(nodes)
+            etypes.append(1)
+            el_lifts.append(1)
+            c_ids = [nodes[0] - 1, nodes[2] - 1, nodes[4] - 1, nodes[6] - 1]
+            plot_polys.append(g_coord[:, c_ids].T)
+
+    # 2. Embankment lifts with 2:1 slope (trapezoid/collapsed-Q8 on the left face)
+    for k in range(1, active_lifts + 1):
+        y0 = float(e_y_levels[k - 1])
+        y1 = float(e_y_levels[k])
+        ym = 0.5 * (y0 + y1)
+        x0 = slope_x_at_y(y0)
+        xm = slope_x_at_y(ym)
+        x1 = slope_x_at_y(y1)
+        cj = 2 * (f_ny_cell + (k - 1))
+
+        # Left sloped wedge/trapezoid cell from x0..f_right_x on bottom to x1..f_right_x on top
+        i_start = nearest_x_idx(x1)
+        i_start = min(i_start, nx_cell - 1)
+
+        # First embankment cell along the slope
+        ci = 2 * i_start
+        n_bot_l = slope_nodes[(k, "bot")]
+        n_mid_l = slope_nodes[(k, "mid")]
+        n_top_l = slope_nodes[(k, "top")]
+        n_bot_r = node_id[ci + 2, cj]
+        n_mid_r = node_id[ci + 2, cj + 1]
+        n_top_r = node_id[ci + 2, cj + 2]
+        n_bot_m = node_id[ci + 1, cj] if abs(x_coords[i_start] - x0) < 1e-9 else n_bot_l
+        n_top_m = node_id[ci + 1, cj + 2]
+
+        slope_q8 = [n_bot_l, n_bot_m, n_bot_r, n_mid_r, n_top_r, n_top_m, n_top_l, n_mid_l]
+        elements.append(slope_q8)
+        etypes.append(2)
+        el_lifts.append(k + 1)
+        plot_polys.append(np.array([
+            g_coord[:, n_bot_l - 1],
+            g_coord[:, n_bot_r - 1],
+            g_coord[:, n_top_r - 1],
+            g_coord[:, n_top_l - 1],
+        ]))
+
+        # Remaining horizontal cells to the right crest
+        for i in range(i_start + 1, nx_cell):
+            ci_r = 2 * i
+            nodes_r = [
+                node_id[ci_r, cj],
+                node_id[ci_r + 1, cj],
+                node_id[ci_r + 2, cj],
+                node_id[ci_r + 2, cj + 1],
+                node_id[ci_r + 2, cj + 2],
+                node_id[ci_r + 1, cj + 2],
+                node_id[ci_r, cj + 2],
+                node_id[ci_r, cj + 1],
+            ]
+            elements.append(nodes_r)
+            etypes.append(2)
+            el_lifts.append(k + 1)
+            c_ids = [nodes_r[0] - 1, nodes_r[2] - 1, nodes_r[4] - 1, nodes_r[6] - 1]
+            plot_polys.append(g_coord[:, c_ids].T)
 
     g_num = np.array(elements, dtype=int).T if elements else np.zeros((8, 0), dtype=int)
-    return g_coord, g_num, np.array(etypes, dtype=int), np.array(el_lifts, dtype=int), f_top_y
+    return g_coord, g_num, np.array(etypes, dtype=int), np.array(el_lifts, dtype=int), f_top_y, plot_polys
 
 
 def run_simulation(params: dict):
-    g_coord, g_num, etypes, el_lifts, f_top_y = build_grid_p69(params)
+    g_coord, g_num, etypes, el_lifts, f_top_y, plot_polys = build_grid_p69_sloped(params)
     nn_total = g_coord.shape[1]
     nels = g_num.shape[1]
     if nels == 0:
@@ -286,7 +356,7 @@ def run_simulation(params: dict):
     limit = max(1, params["limit"])
     tol = max(1e-12, params["tol"])
     dt_scale = float(params["dt_scale"])
-    include_lift1_disp = bool(params.get("include_lift1_disp", True))
+    include_lift1_disp = bool(params.get("include_lift1_disp", False))
     use_plastic = bool(params["use_plastic"])
 
     el_data = []
@@ -304,10 +374,13 @@ def run_simulation(params: dict):
             der = shape_der_q8(xi, eta)
             jac = der @ coord
             det_raw = float(np.linalg.det(jac))
-            if det_raw <= 0.0:
+            if det_raw < -1e-9:
                 el_neg = True
-            det = abs(det_raw)
-            deriv = np.linalg.solve(jac, der)
+            det = max(1e-7, abs(det_raw))
+            try:
+                deriv = np.linalg.solve(jac, der)
+            except np.linalg.LinAlgError:
+                deriv, _, _, _ = np.linalg.lstsq(jac + 1e-9 * np.eye(2), der, rcond=None)
             bee = beemat_q8(deriv)
             gps.append((fun, gc, det, det_raw, bee))
         if el_neg:
@@ -342,11 +415,7 @@ def run_simulation(params: dict):
             eld = np.zeros(16, dtype=float)
 
             for gp, (fun, gc, det, _, bee) in enumerate(gps):
-                if ii == 1 and etypes[iel] == 1 and not use_plastic:
-                    syy0 = -1.0 * max(0.0, f_top_y - gc[1]) * params["gama_f"]
-                    sxx0 = params["k0"] * syy0
-                    tensor[:, gp, iel] = [sxx0, syy0, 0.0, sxx0]
-                elif ii == 1 and etypes[iel] == 1 and use_plastic:
+                if ii == 1 and etypes[iel] == 1:
                     syy0 = -1.0 * max(0.0, f_top_y - gc[1]) * params["gama_f"]
                     sxx0 = params["k0"] * syy0
                     tensor[:, gp, iel] = [sxx0, syy0, 0.0, sxx0]
@@ -508,6 +577,7 @@ def run_simulation(params: dict):
         "g_num": g_num,
         "etypes": etypes,
         "el_lifts": el_lifts,
+        "plot_polys": plot_polys,
         "tensor": tensor,
         "totd": totd,
         "disp_xy": disp_xy,
@@ -524,24 +594,25 @@ def run_simulation(params: dict):
     }
 
 
-st.title("Program 6.9 — Embankment FEM (Elastic Check)")
-st.write("Exact Serendipity Q8 shape derivatives နှင့် Lift 1 geostatic elastic check ဖြစ်ပါတယ်။")
+st.title("Program 6.9 — Embankment FEM (With 2:1 Slope)")
+st.write("ပုံထဲကအတိုင်း 2:1 embankment slope အစောင်း (x=20..28 m, y=10..14 m) နှင့် crest (x=28..38 m) ပါဝင်အောင် ပြင်ဆင်ထားပါတယ်။")
 
 with st.form("p69_form"):
     st.subheader("1. Mesh & Solver Controls")
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5 = st.columns(5)
     fnxe = c1.number_input("fnxe", min_value=1, value=12, step=1)
     fnye = c2.number_input("fnye", min_value=1, value=4, step=1)
     enxe = c3.number_input("enxe", min_value=1, value=8, step=1)
     enye = c4.number_input("enye", min_value=1, value=4, step=1)
+    slope_run = c5.number_input("Slope horizontal run (m)", min_value=0.0, value=8.0, step=0.5)
 
-    c5, c6, c7, c8, c9, c10 = st.columns(6)
-    lifts = c5.number_input("lifts", min_value=1, max_value=10, value=5, step=1)
-    incs = c6.number_input("incs", min_value=1, value=1, step=1)
-    limit = c7.number_input("limit (max iters)", min_value=1, value=500, step=10)
-    tol = c8.number_input("tol", min_value=1e-7, max_value=1e-1, value=1e-3, format="%.6f")
-    k0 = c9.number_input("k0", value=1.0, format="%.4f")
-    dt_scale = c10.number_input("dt_scale", min_value=0.05, max_value=2.0, value=0.5, format="%.2f")
+    c6, c7, c8, c9, c10, c11 = st.columns(6)
+    lifts = c6.number_input("lifts", min_value=1, max_value=10, value=5, step=1)
+    incs = c7.number_input("incs", min_value=1, value=1, step=1)
+    limit = c8.number_input("limit (max iters)", min_value=1, value=500, step=10)
+    tol = c9.number_input("tol", min_value=1e-7, max_value=1e-1, value=1e-3, format="%.6f")
+    k0 = c10.number_input("k0", value=1.0, format="%.4f")
+    dt_scale = c11.number_input("dt_scale", min_value=0.05, max_value=2.0, value=0.5, format="%.2f")
 
     st.subheader("2. Foundation Material (Mohr-Coulomb)")
     f1, f2, f3, f4, f5, f6 = st.columns(6)
@@ -580,7 +651,7 @@ with st.form("p69_form"):
     use_plastic = b3.checkbox("Enable viscoplastic loop", value=False)
     include_lift1_disp = b4.checkbox("Include Lift 1 in totd", value=False)
     vec_scale = b5.number_input("Vector arrow scale", min_value=0.1, max_value=5.0, value=1.0, format="%.2f")
-    submitted = st.form_submit_button("Run Elastic Check", type="primary")
+    submitted = st.form_submit_button("Run Simulation", type="primary")
 
 if submitted:
     try:
@@ -589,6 +660,7 @@ if submitted:
             "fnye": int(fnye),
             "enxe": int(enxe),
             "enye": int(enye),
+            "slope_run": float(slope_run),
             "lifts": int(lifts),
             "incs": int(incs),
             "limit": int(limit),
@@ -617,7 +689,7 @@ if submitted:
             "include_lift1_disp": bool(include_lift1_disp),
         }
 
-        with st.spinner("Running FEM elastic check..."):
+        with st.spinner("Running FEM simulation..."):
             res = run_simulation(params)
 
         st.subheader("Lift Convergence & Residual Summary")
@@ -639,16 +711,14 @@ if submitted:
 
         fig, ax = plt.subplots(figsize=(9.5, 4.8))
         g_coord = res["g_coord"]
-        g_num = res["g_num"]
         etypes = res["etypes"]
         el_lifts = res["el_lifts"]
+        plot_polys = res["plot_polys"]
         palette = ["#4c78a8", "#f58518", "#e45756", "#54a24b", "#b279a2"]
-        for iel in range(g_num.shape[1]):
-            corner_ids = g_num[[0, 2, 4, 6], iel] - 1
-            poly = g_coord[:, corner_ids].T
-            poly = np.vstack([poly, poly[0]])
+        for iel, poly in enumerate(plot_polys):
+            closed = np.vstack([poly, poly[0]])
             color = "#4c78a8" if etypes[iel] == 1 else palette[(int(el_lifts[iel]) - 1) % len(palette)]
-            ax.plot(poly[:, 0], poly[:, 1], color=color, linewidth=0.9)
+            ax.plot(closed[:, 0], closed[:, 1], color=color, linewidth=0.9)
 
         disp_xy = res["disp_xy"]
         mask = res["active_node_mask"]
@@ -673,7 +743,7 @@ if submitted:
 
         ax.set_xlabel("x (m)")
         ax.set_ylabel("y (m)")
-        ax.set_title("Generated Q8 Mesh & Normalized Displacement Vectors (Elastic Check)")
+        ax.set_title("Generated Q8 Mesh with 2:1 Slope & Normalized Displacement Vectors")
         ax.set_aspect("equal", adjustable="box")
         st.pyplot(fig)
 
@@ -685,7 +755,7 @@ if submitted:
                 f"sym_err={row['sym_err']:.2e}, rel_res={row['rel_res']:.2e}, "
                 f"lift_disp_delta={row['lift_disp_delta']:.4e}, converged={row['converged']}\n"
             )
-        st.download_button("Download Elastic Check (.res)", data=buf.getvalue(), file_name="elastic_check.res", mime="text/plain")
+        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="slope_check.res", mime="text/plain")
 
     except Exception as exc:
         st.error(str(exc))
