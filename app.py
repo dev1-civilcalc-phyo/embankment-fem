@@ -403,7 +403,7 @@ def run_small_sanity_sweep(base_c: float = 14.0, gamma: float = 20.0, k0: float 
                 nf[i_idx, j_idx] = neq
 
     dee = deemat(1.0e5, 0.30)
-    pts, wts = gauss_2x2()
+    pts, wts = gauss_quad_2x2()
     k_mat = lil_matrix((neq, neq), dtype=float)
     loads = np.zeros(neq + 1, dtype=float)
 
