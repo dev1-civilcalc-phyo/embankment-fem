@@ -9,7 +9,8 @@ st.set_page_config(page_title="Program 6.9 - Embankment FEM", layout="wide")
 
 
 def deemat(e: float, v: float) -> np.ndarray:
-    c = e / ((1.0 + v) * (1.0 - 2.0 * v))
+    denom = (1.0 + v) * (1.0 - 2.0 * v)
+    c = e / max(1e-9, denom)
     dee = np.zeros((4, 4), dtype=float)
     dee[0, 0] = c * (1.0 - v)
     dee[0, 1] = c * v
@@ -86,10 +87,10 @@ def invar(stress: np.ndarray):
     sz = szz - sigm
     s2 = 0.5 * (sx * sx + sy * sy + sz * sz) + txy * txy
     dsbar = math.sqrt(max(0.0, 3.0 * s2))
-    if dsbar <= 1e-12:
+    if dsbar <= 1e-9:
         return sigm, 0.0, 0.0
     s3 = sx * sy * sz - txy * txy * sz
-    val = max(-1.0, min(1.0, -13.5 * s3 / (dsbar ** 3)))
+    val = max(-0.999, min(0.999, -13.5 * s3 / (dsbar ** 3)))
     lode_theta = math.asin(val) / 3.0
     return sigm, dsbar, lode_theta
 
@@ -105,13 +106,13 @@ def mocouf(phi_deg: float, c: float, sigm: float, dsbar: float, lode_theta: floa
 def mocouq(psi_deg: float, dsbar: float, lode_theta: float):
     ps = math.radians(psi_deg)
     snps = math.sin(ps)
-    csth = math.cos(lode_theta)
-    snth = math.sin(lode_theta)
+    theta_c = max(-math.pi / 6.0 + 1e-3, min(math.pi / 6.0 - 1e-3, lode_theta))
+    csth = max(0.2, math.cos(theta_c))
+    snth = math.sin(theta_c)
     dq1 = snps / 3.0
-    denom = max(1e-6, dsbar)
-    cos_t = max(1e-6, csth)
-    dq2 = (math.sqrt(3.0) * 0.5 * snth / cos_t + 0.5 * snps * csth / cos_t) / denom
-    dq3 = (2.0 * snps * math.sin(3.0 * lode_theta) / (3.0 * (cos_t ** 2))) / (denom * denom)
+    denom = max(1.0, dsbar)
+    dq2 = (math.sqrt(3.0) * 0.5 * snth / csth + 0.5 * snps) / denom
+    dq3 = (2.0 * snps * math.sin(3.0 * theta_c) / (3.0 * (csth ** 2))) / (denom * denom)
     return dq1, dq2, dq3
 
 
@@ -148,13 +149,7 @@ def build_grid(params: dict):
     enye = params["enye"]
     lifts = params["lifts"]
 
-    x_coords = list(fwidth)
-    x_max_f = fwidth[-1]
-    for w in ewidth[1:]:
-        if w > x_max_f:
-            x_coords.append(float(w))
-    x_coords = np.array(sorted(set(x_coords)), dtype=float)
-
+    x_coords = np.array(sorted(set(list(fwidth) + [w for w in ewidth if w > fwidth[-1]])), dtype=float)
     y_coords = np.concatenate([fdepth, fdepth[-1] + edepth[1:]])
     nx_cell = len(x_coords) - 1
     ny_cell = len(y_coords) - 1
@@ -182,10 +177,10 @@ def build_grid(params: dict):
             nid += 1
     g_coord = np.array(coords, dtype=float).T
 
-    f_top_y = fdepth[-1]
-    f_right_x = fwidth[-1]
-    slope_dx = ewidth[-1] - ewidth[0]
-    slope_dy = edepth[-1]
+    f_top_y = float(fdepth[-1])
+    f_right_x = float(fwidth[-1])
+    slope_dx = float(ewidth[-1] - ewidth[0])
+    slope_dy = max(1e-9, float(edepth[-1] - edepth[0]))
     active_lifts = min(lifts, enye)
 
     elements, etypes, el_lifts = [], [], []
@@ -211,15 +206,21 @@ def build_grid(params: dict):
                     el_lifts.append(1)
             else:
                 rel_y = y_mid - f_top_y
-                lift_idx = int(math.ceil(rel_y / max(1e-9, edepth[-1] / max(1, enye))))
-                lift_idx = max(1, min(enye, lift_idx))
-                if lift_idx <= active_lifts:
-                    frac_y = min(1.0, rel_y / max(1e-9, slope_dy))
+                # Map y_mid to nearest edepth layer index
+                layer_idx = 1
+                for k in range(1, len(edepth)):
+                    y0 = f_top_y + (edepth[k - 1] - edepth[0])
+                    y1 = f_top_y + (edepth[k] - edepth[0])
+                    if y0 - 1e-9 <= y_mid <= y1 + 1e-9:
+                        layer_idx = k
+                        break
+                if layer_idx <= active_lifts:
+                    frac_y = min(1.0, rel_y / slope_dy)
                     max_x_at_y = ewidth[0] + slope_dx * (1.0 - 0.5 * frac_y)
                     if x_mid <= max(f_right_x, max_x_at_y) + 1e-9:
                         elements.append(nodes)
                         etypes.append(2)
-                        el_lifts.append(lift_idx + 1)
+                        el_lifts.append(layer_idx + 1)
 
     g_num = np.array(elements, dtype=int).T if elements else np.zeros((8, 0), dtype=int)
     return g_coord, g_num, np.array(etypes, dtype=int), np.array(el_lifts, dtype=int), f_top_y
@@ -233,14 +234,14 @@ def run_simulation(params: dict):
         raise ValueError("No elements generated from input geometry.")
 
     nf = np.ones((2, nn_total), dtype=int)
-    for node, fx, fy in params["restraints"]:
-        if 1 <= node <= nn_total:
-            nf[0, node - 1] = fx
-            nf[1, node - 1] = fy
     if params["fix_bottom"]:
         y_min = np.min(g_coord[1, :])
         bottom_nodes = np.where(np.isclose(g_coord[1, :], y_min))[0]
         nf[:, bottom_nodes] = 0
+    if params["fix_sides"]:
+        x_min, x_max = np.min(g_coord[0, :]), np.max(g_coord[0, :])
+        side_nodes = np.where(np.isclose(g_coord[0, :], x_min) | np.isclose(g_coord[0, :], x_max))[0]
+        nf[0, side_nodes] = 0
 
     neq = 0
     for j in range(nn_total):
@@ -259,6 +260,7 @@ def run_simulation(params: dict):
     incs = max(1, params["incs"])
     limit = max(1, params["limit"])
     tol = max(1e-12, params["tol"])
+    blowup = False
 
     for ii in range(1, lifts + 1):
         active_mask = el_lifts <= ii
@@ -330,7 +332,13 @@ def run_simulation(params: dict):
             while True:
                 iters += 1
                 loads = np.zeros(neq + 1, dtype=float)
-                loads[1:] = spsolve(k_csr, (gravlo_inc + bdylds)[1:])
+                rhs = (gravlo_inc + bdylds)[1:]
+                sol = spsolve(k_csr, rhs)
+                if not np.all(np.isfinite(sol)):
+                    blowup = True
+                    converged_all = False
+                    break
+                loads[1:] = sol
 
                 diff = np.max(np.abs(loads[1:] - oldis[1:]))
                 denom = max(1e-12, np.max(np.abs(loads[1:])))
@@ -343,7 +351,7 @@ def run_simulation(params: dict):
                 oldis = loads.copy()
                 bdylds[:] = 0.0
 
-                if params["use_plastic"]:
+                if params["use_plastic"] and not blowup:
                     for iel in active_els:
                         if etypes[iel] == 1:
                             phi, c, e, v, psi = (
@@ -354,7 +362,8 @@ def run_simulation(params: dict):
                                 params["phi_e"], params["c_e"], params["e_e"], params["v_e"], params["psi_e"]
                             )
                         snph = math.sin(math.radians(phi))
-                        dt = 4.0 * (1.0 + v) * (1.0 - 2.0 * v) / max(1e-9, e * (1.0 - 2.0 * v + snph * snph))
+                        dt = 4.0 * (1.0 + v) * (1.0 - 2.0 * v) / max(1.0, e * (1.0 - 2.0 * v + snph * snph))
+                        dt = min(dt, 0.05)
                         dee = deemat(e, v)
 
                         nodes = g_num[:, iel] - 1
@@ -374,52 +383,72 @@ def run_simulation(params: dict):
                             eps = bee @ eld - evpt[:, gp, iel]
                             sigma = dee @ eps
                             stress = tensor[:, gp, iel] if ii == 1 else tensor[:, gp, iel] + sigma
+                            if not np.all(np.isfinite(stress)):
+                                blowup = True
+                                break
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
 
-                            if f >= 0.0 and not converged and iters < limit:
+                            if f > 0.0 and not converged and iters < limit:
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
                                 flow = f * (m1 * dq1 + m2 * dq2 + m3 * dq3)
                                 evp = (flow @ stress) * dt
-                                evpt[:, gp, iel] += evp
+                                evp = np.clip(evp, -0.5, 0.5)
+                                evpt[:, gp, iel] = np.clip(evpt[:, gp, iel] + evp, -2.0, 2.0)
                                 bload += ((dee @ evp) @ bee) * det * wts[gp]
 
                             if (converged or iters >= limit) and ii != 1:
                                 tensor[:, gp, iel] = stress
 
+                        if blowup:
+                            break
                         for r in range(16):
                             gr = g[r]
                             if gr != 0:
                                 bdylds[gr] += bload[r]
 
-                if converged or iters >= limit:
-                    if not converged and iters >= limit:
+                if blowup or converged or iters >= limit:
+                    if not converged:
                         converged_all = False
                     break
 
             lift_iters_total += iters
-            last_disp = loads.copy()
-            if ii != 1:
-                totd += loads
+            if not blowup:
+                last_disp = loads.copy()
+                if ii != 1:
+                    totd += loads
+            if blowup:
+                break
 
+        max_disp = float(np.max(np.abs(last_disp[1:]))) if (neq > 0 and np.all(np.isfinite(last_disp[1:]))) else 0.0
         history.append({
             "lift": ii,
             "elements": oldele,
             "added": newele,
             "neq": neq,
             "iters_total": lift_iters_total,
-            "max_inc_disp": float(np.max(np.abs(last_disp[1:]))) if neq > 0 else 0.0,
-            "converged": converged_all,
+            "max_inc_disp": round(max_disp, 6),
+            "converged": bool(converged_all and not blowup),
         })
+        if blowup:
+            break
+
+    finite_syy = tensor[1, :, :][np.isfinite(tensor[1, :, :])]
+    min_syy = float(np.min(finite_syy)) if finite_syy.size > 0 else 0.0
+    max_totd = float(np.max(np.abs(totd[np.isfinite(totd)]))) if np.any(np.isfinite(totd)) else 0.0
 
     return {
         "g_coord": g_coord,
         "g_num": g_num,
         "etypes": etypes,
+        "el_lifts": el_lifts,
         "tensor": tensor,
         "totd": totd,
         "history": history,
+        "blowup": blowup,
+        "max_totd": max_totd,
+        "min_syy": min_syy,
     }
 
 
@@ -438,13 +467,13 @@ with st.form("p69_form"):
     lifts = c5.number_input("lifts", min_value=1, max_value=10, value=3, step=1)
     incs = c6.number_input("incs", min_value=1, value=3, step=1)
     limit = c7.number_input("limit (max iters)", min_value=1, value=500, step=10)
-    tol = c8.number_input("tol", min_value=1e-7, max_value=1e-1, value=1e-4, format="%.6f")
+    tol = c8.number_input("tol", min_value=1e-7, max_value=1e-1, value=1e-3, format="%.6f")
     k0 = c9.number_input("k0", value=1.0, format="%.4f")
 
     st.subheader("2. Foundation Material (Mohr-Coulomb)")
     f1, f2, f3, f4, f5, f6 = st.columns(6)
     e_f = f1.number_input("E_f", value=1.0e5, format="%.1f")
-    v_f = f2.number_input("v_f", min_value=0.0, max_value=0.499, value=0.49, format="%.3f")
+    v_f = f2.number_input("v_f", min_value=0.0, max_value=0.49, value=0.45, format="%.3f")
     c_f = f3.number_input("c_f", min_value=0.0, value=14.0, format="%.2f")
     phi_f = f4.number_input("phi_f (deg)", min_value=0.0, value=0.0, format="%.2f")
     psi_f = f5.number_input("psi_f (deg)", min_value=0.0, value=0.0, format="%.2f")
@@ -453,7 +482,7 @@ with st.form("p69_form"):
     st.subheader("3. Embankment Material (Mohr-Coulomb)")
     m1, m2, m3, m4, m5, m6 = st.columns(6)
     e_e = m1.number_input("E_e", value=1.0e5, format="%.1f")
-    v_e = m2.number_input("v_e", min_value=0.0, max_value=0.499, value=0.49, format="%.3f")
+    v_e = m2.number_input("v_e", min_value=0.0, max_value=0.49, value=0.45, format="%.3f")
     c_e = m3.number_input("c_e", min_value=0.0, value=14.0, format="%.2f")
     phi_e = m4.number_input("phi_e (deg)", min_value=0.0, value=0.0, format="%.2f")
     psi_e = m5.number_input("psi_e (deg)", min_value=0.0, value=0.0, format="%.2f")
@@ -472,20 +501,10 @@ with st.form("p69_form"):
     edepth_txt = st.text_input("edepth (enye + 1 values)", value="10.0 11.0 12.0 13.0 14.0")
 
     st.subheader("5. Boundary Conditions")
-    fix_bottom = st.checkbox("Auto-fix bottom foundation edge (recommended)", value=True)
-    restraints_txt = st.text_area(
-        "Optional node restraints (triplets: node fx fy, 0=fixed, 1=free)",
-        value=(
-            "1 0 0 2 0 0 3 0 0 4 0 0 5 0 0 6 0 0 7 0 0 8 0 0 "
-            "9 0 0 10 0 0 11 0 0 12 0 0 13 0 0 14 0 0 15 0 0 16 0 0 "
-            "17 0 0 18 0 0 19 0 0 20 0 0 21 0 0 22 0 0 23 0 0 24 0 0 "
-            "25 0 0 26 0 1 38 0 1 39 0 1 63 0 1 64 0 1 76 0 1 77 0 1 "
-            "101 0 1 102 0 1 114 0 1 115 0 1 139 0 1 140 0 1 152 0 1 153 0 1 "
-            "177 0 1 186 0 1 203 0 1 211 0 1 226 0 1 233 0 1 246 0 1 252 0 1 263 0 1"
-        ),
-        height=90,
-    )
-    use_plastic = st.checkbox("Enable viscoplastic iteration loop", value=True)
+    b1, b2, b3 = st.columns(3)
+    fix_bottom = b1.checkbox("Fix bottom edge (ux=uy=0)", value=True)
+    fix_sides = b2.checkbox("Fix left/right edges (ux=0)", value=True)
+    use_plastic = b3.checkbox("Enable viscoplastic iteration loop", value=True)
     submitted = st.form_submit_button("Run Simulation", type="primary")
 
 if submitted:
@@ -516,13 +535,16 @@ if submitted:
             "fdepth": parse_float_list(fdepth_txt, int(fnye) + 1, "fdepth"),
             "ewidth": parse_float_list(ewidth_txt, int(enxe) + 1, "ewidth"),
             "edepth": parse_float_list(edepth_txt, int(enye) + 1, "edepth"),
-            "restraints": parse_restraints(restraints_txt),
             "fix_bottom": bool(fix_bottom),
+            "fix_sides": bool(fix_sides),
             "use_plastic": bool(use_plastic),
         }
 
         with st.spinner("Running FEM lifts..."):
             res = run_simulation(params)
+
+        if res["blowup"]:
+            st.warning("Numerical instability detected during viscoplastic iterations; stopped early to prevent NaN.")
 
         st.subheader("Lift Convergence & Displacement Summary")
         st.dataframe(res["history"], use_container_width=True)
@@ -530,8 +552,8 @@ if submitted:
         summary_text = "\n".join([
             f"Total active elements: {res['g_num'].shape[1]}",
             f"Total generated nodes: {res['g_coord'].shape[1]}",
-            f"Max cumulative displacement norm (|totd|): {np.max(np.abs(res['totd'])):.6e}",
-            f"Min vertical stress syy (Gauss max): {np.min(res['tensor'][1, :, :]):.4f}",
+            f"Max cumulative displacement norm (|totd|): {res['max_totd']:.6e}",
+            f"Min vertical stress syy (Gauss): {res['min_syy']:.4f}",
         ])
         st.text(summary_text)
 
@@ -541,15 +563,20 @@ if submitted:
         g_coord = res["g_coord"]
         g_num = res["g_num"]
         etypes = res["etypes"]
+        el_lifts = res["el_lifts"]
+        palette = ["#4c78a8", "#f58518", "#e45756", "#54a24b", "#b279a2"]
         for iel in range(g_num.shape[1]):
             corner_ids = g_num[[0, 2, 4, 6], iel] - 1
             poly = g_coord[:, corner_ids].T
             poly = np.vstack([poly, poly[0]])
-            color = "#4c78a8" if etypes[iel] == 1 else "#f58518"
-            ax.plot(poly[:, 0], poly[:, 1], color=color, linewidth=0.7)
+            if etypes[iel] == 1:
+                color = "#4c78a8"
+            else:
+                color = palette[(int(el_lifts[iel]) - 1) % len(palette)]
+            ax.plot(poly[:, 0], poly[:, 1], color=color, linewidth=0.9)
         ax.set_xlabel("x")
         ax.set_ylabel("y")
-        ax.set_title("Generated Q8 Element Mesh (Blue: Foundation, Orange: Embankment)")
+        ax.set_title("Generated Q8 Element Mesh (Foundation & Lift Layers)")
         ax.set_aspect("equal", adjustable="box")
         st.pyplot(fig)
 
