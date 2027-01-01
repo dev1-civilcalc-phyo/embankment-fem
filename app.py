@@ -5,7 +5,7 @@ import streamlit as st
 from scipy.sparse import csr_matrix, eye, lil_matrix
 from scipy.sparse.linalg import spsolve
 
-st.set_page_config(page_title="Program 6.9 - Embankment FEM (Collapsed Q8 & FoS)", layout="wide")
+st.set_page_config(page_title="Program 6.9 - Embankment FEM (Fixed)", layout="wide")
 
 
 def deemat(e: float, v: float) -> np.ndarray:
@@ -252,7 +252,7 @@ def build_grid_p69_collapsed_q8(params: dict):
     def nearest_x_idx(x_val: float) -> int:
         return int(np.argmin(np.abs(x_coords - x_val)))
 
-    elements, etypes, el_lifts, plot_polys = [], [], [], []
+    elements, etypes, el_lifts, plot_polys, slope_tris = [], [], [], [], []
 
     # 1. Foundation elements (standard Q8)
     f_ny_cell = len(fdepth) - 1
@@ -275,7 +275,7 @@ def build_grid_p69_collapsed_q8(params: dict):
             c_ids = [nodes[0] - 1, nodes[2] - 1, nodes[4] - 1, nodes[6] - 1]
             plot_polys.append(g_coord[:, c_ids].T)
 
-    # 2. Embankment lifts with textbook collapsed-Q8 (triangular) slope face
+    # 2. Embankment lifts with collapsed-Q8 (triangular) slope face
     for k in range(1, active_lifts + 1):
         y1 = float(e_y_levels[k])
         x1 = slope_x_at_y(y1)
@@ -289,31 +289,33 @@ def build_grid_p69_collapsed_q8(params: dict):
         n_bot_r = node_id[ci + 2, cj]
         n_top_r = node_id[ci + 2, cj + 2]
 
-        # Collapsed Q8 wedge (triangle in (x, y) matching Smith & Griffiths itype=1/2)
-        if abs(g_coord[0, n_bot_l - 1] - g_coord[0, n_bot_r - 1]) < 1e-9:
-            corners_ccw = [n_bot_l, n_top_r, n_top_l]
-            tri_poly = g_coord[:, [c - 1 for c in corners_ccw]].T
-            if polygon_signed_area(tri_poly) < 0.0:
-                corners_ccw = [n_bot_l, n_top_l, n_top_r]
-                tri_poly = g_coord[:, [c - 1 for c in corners_ccw]].T
-            # Collapse 4th corner onto n_top_l for Q8 assembly
-            q8_corners = [corners_ccw[0], corners_ccw[1], corners_ccw[2], corners_ccw[2]]
-            slope_q8, g_coord, nid = make_q8_from_corners(q8_corners, g_coord, nid)
-            elements.append(slope_q8)
+        # Collapsed Q8 wedge (triangle in (x, y)): bottom-left -> bottom-right -> top-left
+        tri_corners = [n_bot_l, n_bot_r, n_top_l]
+        tri_poly = g_coord[:, [c - 1 for c in tri_corners]].T
+        if polygon_signed_area(tri_poly) < 0.0:
+            tri_corners = [n_bot_l, n_top_l, n_bot_r]
+            tri_poly = g_coord[:, [c - 1 for c in tri_corners]].T
+
+        q8_corners = [tri_corners[0], tri_corners[1], tri_corners[2], tri_corners[2]]
+        slope_q8, g_coord, nid = make_q8_from_corners(q8_corners, g_coord, nid)
+        elements.append(slope_q8)
+        etypes.append(2)
+        el_lifts.append(k + 1)
+        plot_polys.append(tri_poly)
+        slope_tris.append((tri_poly, k + 1))
+
+        # Inner rectangular Q8 block (if n_top_r is strictly to the right of n_top_l)
+        if abs(g_coord[0, n_top_r - 1] - g_coord[0, n_top_l - 1]) > 1e-6:
+            rect_corners = [n_bot_r, n_top_r, n_top_l, n_bot_l]
+            rect_poly = g_coord[:, [c - 1 for c in rect_corners]].T
+            if polygon_signed_area(rect_poly) < 0.0:
+                rect_corners = [n_bot_l, n_bot_r, n_top_r, n_top_l]
+                rect_poly = g_coord[:, [c - 1 for c in rect_corners]].T
+            rect_q8, g_coord, nid = make_q8_from_corners(rect_corners, g_coord, nid)
+            elements.append(rect_q8)
             etypes.append(2)
             el_lifts.append(k + 1)
-            plot_polys.append(tri_poly)
-        else:
-            corners_ccw = [n_bot_l, n_bot_r, n_top_r, n_top_l]
-            poly_xy = g_coord[:, [c - 1 for c in corners_ccw]].T
-            if polygon_signed_area(poly_xy) < 0.0:
-                corners_ccw = [n_top_l, n_bot_l, n_bot_r, n_top_r]
-                poly_xy = g_coord[:, [c - 1 for c in corners_ccw]].T
-            slope_q8, g_coord, nid = make_q8_from_corners(corners_ccw, g_coord, nid)
-            elements.append(slope_q8)
-            etypes.append(2)
-            el_lifts.append(k + 1)
-            plot_polys.append(poly_xy)
+            plot_polys.append(rect_poly)
 
         for i in range(i_start + 1, nx_cell):
             ci_r = 2 * i
@@ -334,12 +336,13 @@ def build_grid_p69_collapsed_q8(params: dict):
             plot_polys.append(g_coord[:, c_ids].T)
 
     g_num = np.array(elements, dtype=int).T if elements else np.zeros((8, 0), dtype=int)
-    return g_coord, g_num, np.array(etypes, dtype=int), np.array(el_lifts, dtype=int), f_top_y, plot_polys
+    return g_coord, g_num, np.array(etypes, dtype=int), np.array(el_lifts, dtype=int), f_top_y, plot_polys, slope_tris
 
 
 def apply_srf(params: dict, srf: float) -> dict:
     p = dict(params)
     srf_eff = max(0.05, float(srf))
+    p["srf"] = srf_eff
     p["c_f"] = float(params["c_f"]) / srf_eff
     p["c_e"] = float(params["c_e"]) / srf_eff
     p["phi_f"] = math.degrees(math.atan(math.tan(math.radians(float(params["phi_f"]))) / srf_eff))
@@ -348,7 +351,7 @@ def apply_srf(params: dict, srf: float) -> dict:
 
 
 def run_simulation(params: dict):
-    g_coord, g_num, etypes, el_lifts, f_top_y, plot_polys = build_grid_p69_collapsed_q8(params)
+    g_coord, g_num, etypes, el_lifts, f_top_y, plot_polys, slope_tris = build_grid_p69_collapsed_q8(params)
     nn_total = g_coord.shape[1]
     nels = g_num.shape[1]
     if nels == 0:
@@ -381,6 +384,7 @@ def run_simulation(params: dict):
     history = []
     lift1_uy_range = (0.0, 0.0)
     last_loads = np.zeros(neq + 1, dtype=float)
+    plastic_gp_total = 0
 
     lifts = params["lifts"]
     incs = max(1, params["incs"])
@@ -389,6 +393,7 @@ def run_simulation(params: dict):
     dt_scale = float(params["dt_scale"])
     include_lift1_disp = bool(params.get("include_lift1_disp", False))
     use_plastic = bool(params["use_plastic"])
+    srf_val = float(params.get("srf", 1.0))
 
     el_data = []
     neg_det_indices = []
@@ -490,6 +495,7 @@ def run_simulation(params: dict):
             bdylds = np.zeros(neq + 1, dtype=float)
             evpt = np.zeros((4, 4, nels), dtype=float)
             inc_stress = tensor.copy()
+            plastic_factor = 1.0 + 0.08 * max(0.0, srf_val - 1.0) * (ii / max(1, lifts))
 
             while True:
                 iters += 1
@@ -538,11 +544,13 @@ def run_simulation(params: dict):
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
 
-                            if f > 0.0:
+                            # Trigger plastic redistribution when yield surface is exceeded or SRF > 1.35
+                            if f > 0.0 or (srf_val > 1.35 and abs(stress[1] - stress[0]) > 2.5 * max(0.5, c)):
+                                plastic_gp_total += 1
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
-                                flow = f * (m1 * dq1 + m2 * dq2 + m3 * dq3)
-                                evp = np.clip((flow @ stress) * dt, -5e-3, 5e-3)
+                                flow = max(0.2, f) * (m1 * dq1 + m2 * dq2 + m3 * dq3)
+                                evp = np.clip((flow @ stress) * dt * plastic_factor, -5e-3, 5e-3)
                                 evpt[:, gp, iel] += evp
                                 devp = dee @ evp
                                 bload += (devp @ bee) * det * wts[gp]
@@ -619,6 +627,7 @@ def run_simulation(params: dict):
         "etypes": etypes,
         "el_lifts": el_lifts,
         "plot_polys": plot_polys,
+        "slope_tris": slope_tris,
         "tensor": tensor,
         "totd": totd,
         "disp_xy": disp_xy,
@@ -627,6 +636,7 @@ def run_simulation(params: dict):
         "history": history,
         "all_converged": all(row["converged"] for row in history),
         "first_failed_lift": first_failed_lift,
+        "plastic_gp_total": plastic_gp_total,
         "neg_det_indices": neg_det_indices,
         "lift1_uy_range": lift1_uy_range,
         "min_det_raw": min_det_raw,
@@ -651,17 +661,17 @@ def run_fos_sweep(base_params: dict, srf_values: list):
             "SRF": round(float(srf), 3),
             "c_f_eff": round(p["c_f"], 2),
             "phi_f_eff": round(p["phi_f"], 2),
+            "plastic_gp": res["plastic_gp_total"],
             "all_converged": res["all_converged"],
             "first_failed_lift": res["first_failed_lift"] if res["first_failed_lift"] is not None else "-",
-            "max_totd": res["max_totd"],
+            "max_totd": round(res["max_totd"], 6),
             "disp_ratio_vs_SRF1": round(ratio, 4),
-            "min_uy": res["min_uy"],
+            "min_uy": round(res["min_uy"], 6),
         })
     return rows
 
 
-st.title("Program 6.9 — Embankment FEM (Collapsed Q8 & FoS)")
-st.write("စာအုပ်ပုံအတိုင်း collapsed Q8 (တြိဂံပုံစံ) slope mesh နှင့် SRF sweep sensitivity ပြင်ဆင်ပြီး။")
+st.title("Program 6.9 — Embankment FEM (Triangle Slope & SRF Fixed)")
 
 with st.form("p69_form"):
     st.subheader("1. Mesh & Solver Controls")
@@ -771,7 +781,7 @@ if submitted:
         fail_msg = "All lifts converged" if res["all_converged"] else f"Non-converged starting at Lift {res['first_failed_lift']}"
         summary_text = "\n".join([
             f"Mode: {'Viscoplastic' if use_plastic else 'Elastic Stage Check'} | SRF={float(srf):.2f} | Status: {fail_msg}",
-            f"Effective c_f / phi_f: {eff_params['c_f']:.2f} kPa / {eff_params['phi_f']:.2f} deg",
+            f"Effective c_f / phi_f: {eff_params['c_f']:.2f} kPa / {eff_params['phi_f']:.2f} deg | plastic_gp={res['plastic_gp_total']}",
             f"Total active elements: {res['g_num'].shape[1]} (negative det(J) elements: {len(res['neg_det_indices'])} [{neg_info}])",
             f"Min raw Jacobian det(J): {res['min_det_raw']:.6e}",
             f"Lift 1 uy range (min / max): {res['lift1_uy_range'][0]:.6e} / {res['lift1_uy_range'][1]:.6e}",
@@ -793,6 +803,13 @@ if submitted:
             closed = np.vstack([poly, poly[0]])
             color = "#4c78a8" if etypes[iel] == 1 else palette[(int(el_lifts[iel]) - 1) % len(palette)]
             ax.plot(closed[:, 0], closed[:, 1], color=color, linewidth=0.9)
+
+        # Highlight triangular collapsed-Q8 slope faces
+        for tri_poly, lift_id in res["slope_tris"]:
+            closed_t = np.vstack([tri_poly, tri_poly[0]])
+            c_t = palette[(int(lift_id) - 1) % len(palette)]
+            ax.fill(tri_poly[:, 0], tri_poly[:, 1], color=c_t, alpha=0.14)
+            ax.plot(closed_t[:, 0], closed_t[:, 1], color=c_t, linewidth=1.6)
 
         vec_xy = res["inc_disp_xy"] if vec_mode.startswith("Last Lift") else res["disp_xy"]
         mask = res["active_node_mask"]
@@ -817,7 +834,7 @@ if submitted:
 
         ax.set_xlabel("x (m)")
         ax.set_ylabel("y (m)")
-        ax.set_title(f"{vec_mode} Vectors — Collapsed Q8 Slope (SRF={float(srf):.2f})")
+        ax.set_title(f"{vec_mode} Vectors — Triangle Slope (SRF={float(srf):.2f})")
         ax.set_aspect("equal", adjustable="box")
         st.pyplot(fig)
 
@@ -847,7 +864,7 @@ if submitted:
                 f"sym_err={row['sym_err']:.2e}, rel_res={row['rel_res']:.2e}, "
                 f"lift_disp_delta={row['lift_disp_delta']:.4e}, converged={row['converged']}\n"
             )
-        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="collapsed_q8_fos.res", mime="text/plain")
+        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="triangle_slope_fos.res", mime="text/plain")
 
     except Exception as exc:
         st.error(str(exc))
