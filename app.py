@@ -614,6 +614,7 @@ def run_simulation(params: dict):
             trial_stress = stress_inc_base.copy()
             prev_diff = None
             stagnant_iters = 0
+            runaway_streak = 0
 
             while True:
                 iters += 1
@@ -640,6 +641,7 @@ def run_simulation(params: dict):
                 oldis = loads.copy()
                 bdylds[:] = 0.0
                 inc_plastic_gp = 0
+                iter_max_f = -1e9
 
                 if use_plastic:
                     for iel in active_els:
@@ -653,7 +655,7 @@ def run_simulation(params: dict):
                             )
                         snph = math.sin(math.radians(phi))
                         dt = 4.0 * (1.0 + v) * (1.0 - 2.0 * v) / max(1.0, e * (1.0 - 2.0 * v + snph * snph))
-                        dt = min(dt, 0.002) * dt_scale
+                        dt = min(dt, 0.001) * dt_scale
                         dee = deemat(e, v)
 
                         _, _, g, gps = el_data[iel]
@@ -662,11 +664,7 @@ def run_simulation(params: dict):
 
                         for gp, (_, _, det, _, bee) in enumerate(gps):
                             eps_el = bee @ eld - evpt[:, gp, iel]
-                            base_s = stress_inc_base[:, gp, iel] if ii > 1 else np.zeros(4, dtype=float)
-                            stress = base_s + (dee @ eps_el)
-                            if ii == 1 and etypes[iel] == 1:
-                                stress = tensor[:, gp, iel] + (dee @ eps_el)
-
+                            stress = stress_inc_base[:, gp, iel] + (dee @ eps_el)
                             stress = np.nan_to_num(stress, nan=0.0, posinf=0.0, neginf=0.0)
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
@@ -675,14 +673,15 @@ def run_simulation(params: dict):
                             tau_2d = 0.5 * abs(float(stress[0]) - float(stress[1]))
                             c_floor = max(0.25, c)
                             f_eff = max(f, tau_eq - c_floor, tau_2d - c_floor)
+                            iter_max_f = max(iter_max_f, f_eff)
                             max_f_seen = f_eff if max_f_seen is None else max(max_f_seen, f_eff)
 
                             if f_eff > 0.0 and not converged and iters < limit:
                                 inc_plastic_gp += 1
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
-                                flow = min(f_eff, 50.0) * (m1 * dq1 + m2 * dq2 + m3 * dq3)
-                                evp = (flow @ stress) * dt
+                                flow = min(f_eff, 25.0) * (m1 * dq1 + m2 * dq2 + m3 * dq3)
+                                evp = np.clip((flow @ stress) * dt, -1e-3, 1e-3)
                                 evpt[:, gp, iel] += evp
                                 devp = dee @ evp
                                 bload += (bee.T @ devp) * det * wts[gp]
@@ -700,7 +699,12 @@ def run_simulation(params: dict):
                         converged = False
 
                 active_trial = trial_stress[:, :, active_els]
-                if not np.all(np.isfinite(active_trial)) or float(np.max(np.abs(active_trial))) >= 1e6:
+                if not np.all(np.isfinite(active_trial)) or (use_plastic and iter_max_f >= 1e5):
+                    runaway_streak += 1
+                else:
+                    runaway_streak = 0
+
+                if not np.all(np.isfinite(active_trial)) or runaway_streak >= 3:
                     runaway_aborted = True
                     converged_all = False
                     break
