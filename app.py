@@ -152,15 +152,23 @@ def ensure_ccw_q8(nodes: list, g_coord: np.ndarray) -> list:
     pts, _ = gauss_quad_2x2()
     coord = g_coord[:, np.array(nodes, dtype=int) - 1].T
     dets = [float(np.linalg.det(shape_der_q8(xi, eta) @ coord)) for xi, eta in pts]
-    if min(dets) < 0.0:
-        # Flip xi (left <-> right) while preserving Q8 corner/midside roles:
-        # 0<->2, 1<->1, 6<->4, 7<->3, 5<->5
-        flipped = [nodes[2], nodes[1], nodes[0], nodes[7], nodes[6], nodes[5], nodes[4], nodes[3]]
-        coord_f = g_coord[:, np.array(flipped, dtype=int) - 1].T
-        dets_f = [float(np.linalg.det(shape_der_q8(xi, eta) @ coord_f)) for xi, eta in pts]
-        if min(dets_f) > min(dets):
-            return flipped
-    return nodes
+    if min(dets) >= 0.0:
+        return nodes
+    # Try candidate permutations that preserve Q8 corner/midside roles
+    candidates = [
+        [nodes[2], nodes[1], nodes[0], nodes[7], nodes[6], nodes[5], nodes[4], nodes[3]],
+        [nodes[6], nodes[5], nodes[4], nodes[3], nodes[2], nodes[1], nodes[0], nodes[7]],
+        [nodes[0], nodes[7], nodes[6], nodes[5], nodes[4], nodes[3], nodes[2], nodes[1]],
+    ]
+    best_nodes = nodes
+    best_min = min(dets)
+    for cand in candidates:
+        c_coord = g_coord[:, np.array(cand, dtype=int) - 1].T
+        c_dets = [float(np.linalg.det(shape_der_q8(xi, eta) @ c_coord)) for xi, eta in pts]
+        if min(c_dets) > best_min:
+            best_min = min(c_dets)
+            best_nodes = cand
+    return best_nodes
 
 
 def build_grid_p69(params: dict):
@@ -278,6 +286,7 @@ def run_simulation(params: dict):
     tensor = np.zeros((4, 4, nels), dtype=float)
     totd = np.zeros(neq + 1, dtype=float)
     history = []
+    lift1_uy_range = (0.0, 0.0)
     last_loads = np.zeros(neq + 1, dtype=float)
 
     lifts = params["lifts"]
@@ -289,11 +298,13 @@ def run_simulation(params: dict):
     use_plastic = bool(params["use_plastic"])
 
     el_data = []
+    neg_det_els = 0
     for iel in range(nels):
         nodes = g_num[:, iel] - 1
         coord = g_coord[:, nodes].T
         g = np.array([nf[0, nodes[k // 2]] if k % 2 == 0 else nf[1, nodes[k // 2]] for k in range(16)], dtype=int)
         gps = []
+        el_neg = False
         for gp in range(4):
             xi, eta = pts[gp]
             fun = shape_fun_q8(xi, eta)
@@ -301,10 +312,14 @@ def run_simulation(params: dict):
             der = shape_der_q8(xi, eta)
             jac = der @ coord
             det_raw = float(np.linalg.det(jac))
+            if det_raw < 0.0:
+                el_neg = True
             det = max(1e-9, abs(det_raw))
             deriv = np.linalg.solve(jac + 1e-12 * np.eye(2), der)
             bee = beemat_q8(deriv)
             gps.append((fun, gc, det, det_raw, bee))
+        if el_neg:
+            neg_det_els += 1
         el_data.append((nodes, coord, g, gps))
 
     min_det_raw = min(gp[3] for _, _, _, gps in el_data for gp in gps)
@@ -461,6 +476,10 @@ def run_simulation(params: dict):
 
             lift_iters_total += iters
             last_loads = loads.copy()
+            if ii == 1:
+                uy_vals = [loads[nf[1, j]] for j in range(nn_total) if active_node_mask[j] and nf[1, j] != 0]
+                if uy_vals:
+                    lift1_uy_range = (float(min(uy_vals)), float(max(uy_vals)))
             if ii != 1 or include_lift1_disp:
                 totd += loads
                 lift_disp_delta += float(np.max(np.abs(loads[1:]))) if neq > 0 else 0.0
@@ -498,6 +517,8 @@ def run_simulation(params: dict):
         "disp_xy": disp_xy,
         "active_node_mask": active_node_mask,
         "history": history,
+        "neg_det_els": neg_det_els,
+        "lift1_uy_range": lift1_uy_range,
         "min_det_raw": min_det_raw,
         "max_totd": float(np.max(np.abs(totd))),
         "min_uy": float(np.min(active_uy)),
@@ -507,8 +528,8 @@ def run_simulation(params: dict):
     }
 
 
-st.title("Program 6.9 — Embankment FEM (Elastic Check Fixed)")
-st.write("Q8 Jacobian orientation (all GPs), active-node diagnostics, နှင့် elastic stress accumulation ပြင်ဆင်ထားသော version ဖြစ်ပါတယ်။")
+st.title("Program 6.9 — Embankment FEM (Elastic Check)")
+st.write("Negative Jacobian element count နှင့် Lift 1 uy range ကို ထပ်စစ်နိုင်သော version ဖြစ်ပါတယ်။")
 
 with st.form("p69_form"):
     st.subheader("1. Mesh & Solver Controls")
@@ -608,9 +629,10 @@ if submitted:
 
         summary_text = "\n".join([
             f"Mode: {'Viscoplastic' if use_plastic else 'Elastic Stage Check'}",
-            f"Total active elements: {res['g_num'].shape[1]}",
+            f"Total active elements: {res['g_num'].shape[1]} (negative det(J) elements: {res['neg_det_els']})",
             f"Total generated nodes: {res['g_coord'].shape[1]}",
             f"Min raw Jacobian det(J): {res['min_det_raw']:.6e}",
+            f"Lift 1 uy range (min / max): {res['lift1_uy_range'][0]:.6e} / {res['lift1_uy_range'][1]:.6e}",
             f"Max cumulative displacement norm (|totd|): {res['max_totd']:.6e}",
             f"Active uy range (min / max): {res['min_uy']:.6e} / {res['max_uy']:.6e}",
             f"syy range (min / max, Gauss): {res['min_syy']:.4f} / {res['max_syy']:.4f}",
@@ -655,7 +677,7 @@ if submitted:
 
         ax.set_xlabel("x (m)")
         ax.set_ylabel("y (m)")
-        ax.set_title("Generated Q8 Mesh & Normalized Displacement Vectors (Elastic Check Fixed)")
+        ax.set_title("Generated Q8 Mesh & Normalized Displacement Vectors (Elastic Check)")
         ax.set_aspect("equal", adjustable="box")
         st.pyplot(fig)
 
@@ -671,4 +693,3 @@ if submitted:
 
     except Exception as exc:
         st.error(str(exc))
-
