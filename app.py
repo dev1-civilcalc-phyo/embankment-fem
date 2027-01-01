@@ -130,7 +130,6 @@ def plot_fem_mesh_diagram(
 
     fig, ax = plt.subplots(figsize=(9.5, max(4.8, min(8.5, 0.25 * len(boundary_nodes) + 4.5))))
 
-    # Background layer bands
     boundary_set = set(boundary_nodes)
     b_depths = [depths[n - 1] for n in boundary_nodes]
     for i in range(len(b_depths) - 1):
@@ -139,11 +138,9 @@ def plot_fem_mesh_diagram(
         ax.add_patch(rect)
         ax.axhline(z1, color="#555555", linestyle="--", linewidth=1.0, alpha=0.7)
 
-    # Central FEM backbone & 2-node rod elements
     x_spine = 0.42
     ax.plot(np.full(neq, x_spine), depths, color="#222222", linewidth=2.2, zorder=3)
 
-    # Element ticks & labels
     label_every = max(1, nels // 24)
     for iel in range(nels):
         z_mid = 0.5 * (depths[iel] + depths[iel + 1])
@@ -160,7 +157,6 @@ def plot_fem_mesh_diagram(
                 color="#333333",
             )
 
-    # Nodes
     node_step = max(1, neq // 30)
     fixed_map = {int(nd): float(val) for nd, val in zip(fixed_nodes, fixed_values)}
     for idx in range(neq):
@@ -220,12 +216,15 @@ def plot_dashboard(
     time_final: float,
     settlement_final_m: float,
     sc_m: float,
+    monitor_node: int,
+    excess_col: str,
+    total_col: str,
 ):
     total_h = float(depths[-1])
     palette = ["#d9b382", "#c8d5b9", "#b8c4d0", "#d6c3b3", "#c5b4e3", "#b7d7d8"]
 
-    fig, (ax_sec, ax_u, ax_s) = plt.subplots(
-        1, 3, figsize=(15.5, 5.2), gridspec_kw={"width_ratios": [1.15, 1.0, 1.15]}
+    fig, (ax_sec, ax_u, ax_s, ax_m) = plt.subplots(
+        1, 4, figsize=(19.5, 5.2), gridspec_kw={"width_ratios": [1.05, 1.0, 1.15, 1.05]}
     )
 
     z_top = 0.0
@@ -240,7 +239,7 @@ def plot_dashboard(
             f"H={h:.2f} m | k={float(row['k_m_s']):.2e}\n"
             f"mv={float(row['mv_1_kpa']):.2e}"
         )
-        ax_sec.text(0.5, mid_z, label, ha="center", va="center", fontsize=8.0, color="#111111")
+        ax_sec.text(0.5, mid_z, label, ha="center", va="center", fontsize=7.6, color="#111111")
         z_top += h
 
     for x_pos in np.linspace(0.1, 0.9, 9):
@@ -259,7 +258,7 @@ def plot_dashboard(
         va="bottom",
         color="#b22222",
         fontweight="bold",
-        fontsize=8.8,
+        fontsize=8.5,
     )
 
     if 0.0 <= gwt_depth <= total_h:
@@ -272,18 +271,18 @@ def plot_dashboard(
             ha="right",
             va="bottom",
             color="#004c99",
-            fontsize=8.2,
+            fontsize=8.0,
             fontweight="bold",
         )
 
     if "Top" in drainage_mode and "Drained" in drainage_mode.split("/")[0]:
-        ax_sec.text(0.02, 0.015 * total_h, "Top: Drained", ha="left", va="top", fontsize=8, color="#005500", fontweight="bold")
+        ax_sec.text(0.02, 0.015 * total_h, "Top: Drained", ha="left", va="top", fontsize=7.8, color="#005500", fontweight="bold")
     if "Bottom Drained" in drainage_mode:
         ax_sec.axhline(total_h, color="#008000", linewidth=3.0)
-        ax_sec.text(0.02, total_h - 0.015 * total_h, "Bottom: Drained", ha="left", va="bottom", fontsize=8, color="#005500", fontweight="bold")
+        ax_sec.text(0.02, total_h - 0.015 * total_h, "Bottom: Drained", ha="left", va="bottom", fontsize=7.8, color="#005500", fontweight="bold")
     elif "Bottom Impermeable" in drainage_mode:
         ax_sec.axhline(total_h, color="#222222", linewidth=4.0)
-        ax_sec.text(0.02, total_h - 0.015 * total_h, "Bottom: Impermeable", ha="left", va="bottom", fontsize=8, color="#222222", fontweight="bold")
+        ax_sec.text(0.02, total_h - 0.015 * total_h, "Bottom: Impermeable", ha="left", va="bottom", fontsize=7.8, color="#222222", fontweight="bold")
 
     ax_sec.set_xlim(0.0, 1.0)
     ax_sec.set_xticks([])
@@ -294,22 +293,22 @@ def plot_dashboard(
 
     ax_u.plot(u_hydro, depths, linestyle="-.", color="#0066cc", linewidth=1.6, label="Hydrostatic u_hydro")
     ax_u.plot(u_excess_init, depths, linestyle="--", color="#b22222", linewidth=1.4, label="Initial Excess Δu_0")
-    ax_u.plot(u_excess_profile, depths, marker="o", markersize=3.2, color="#1f77b4", label="Profile Excess Δu")
+    ax_u.plot(u_excess_profile, depths, marker="o", markersize=3.0, color="#1f77b4", label="Profile Excess Δu")
     ax_u.plot(u_hydro + u_excess_profile, depths, color="#2ca02c", linewidth=1.8, label="Profile Total u")
     ax_u.set_ylim(total_h, -0.13 * total_h)
     ax_u.set_xlabel("Pore Pressure (kPa)")
     ax_u.set_title("Pore Pressure vs Depth")
     ax_u.grid(True, linestyle="--", alpha=0.4)
-    ax_u.legend(loc="best", fontsize=7.8)
+    ax_u.legend(loc="best", fontsize=7.5)
 
     if not history_df.empty:
         t_days = history_df["time_days"].to_numpy(dtype=float)
         s_mm = history_df["settlement_m"].to_numpy(dtype=float) * 1000.0
         u_pct = history_df["U_av_s"].to_numpy(dtype=float) * 100.0
 
-        ax_s.plot(t_days, s_mm, color="#8b4513", linewidth=2.2, marker="o", markersize=3.5, label="Settlement (mm)")
+        ax_s.plot(t_days, s_mm, color="#8b4513", linewidth=2.2, marker="o", markersize=3.2, label="Settlement (mm)")
         ax_s.axhline(sc_m * 1000.0, color="#8b4513", linestyle=":", linewidth=1.3, label=f"Ultimate S_c ({sc_m*1000:.1f} mm)")
-        ax_s.scatter([time_final / 86400.0], [settlement_final_m * 1000.0], color="#d62728", zorder=5, s=45, label="Final Settlement")
+        ax_s.scatter([time_final / 86400.0], [settlement_final_m * 1000.0], color="#d62728", zorder=5, s=42, label="Final Settlement")
         ax_s.set_xlabel("Time (days)")
         ax_s.set_ylabel("Settlement (mm)", color="#8b4513")
         ax_s.tick_params(axis="y", labelcolor="#8b4513")
@@ -323,7 +322,21 @@ def plot_dashboard(
 
         lines_1, labels_1 = ax_s.get_legend_handles_labels()
         lines_2, labels_2 = ax_u_twin.get_legend_handles_labels()
-        ax_s.legend(lines_1 + lines_2, labels_1 + labels_2, loc="lower right", fontsize=7.5)
+        ax_s.legend(lines_1 + lines_2, labels_1 + labels_2, loc="lower right", fontsize=7.2)
+
+        # 4th subplot: Monitor node excess_u vs time
+        if excess_col in history_df.columns:
+            ex_vals = history_df[excess_col].to_numpy(dtype=float)
+            ax_m.plot(t_days, ex_vals, color="#d62728", linewidth=2.1, marker="o", markersize=3.2, label=f"Excess Δu (Node {monitor_node})")
+        if total_col in history_df.columns:
+            tot_vals = history_df[total_col].to_numpy(dtype=float)
+            ax_m.plot(t_days, tot_vals, color="#2ca02c", linewidth=1.5, linestyle="--", label=f"Total u (Node {monitor_node})")
+        z_mon = depths[min(max(0, monitor_node - 1), len(depths) - 1)]
+        ax_m.set_xlabel("Time (days)")
+        ax_m.set_ylabel("Pore Pressure (kPa)")
+        ax_m.set_title(f"Monitor Node {monitor_node} (z={z_mon:.2f} m) vs Time")
+        ax_m.grid(True, linestyle="--", alpha=0.4)
+        ax_m.legend(loc="best", fontsize=7.5)
 
     ax_s.set_title("Settlement & Degree of Consolidation")
     plt.tight_layout()
@@ -461,6 +474,8 @@ def run_p82_consolidation(params: dict) -> dict:
     u_ex_profile = u_ex.copy()
     time_profile = 0.0
     nres_idx = min(max(0, nres - 1), neq - 1)
+    excess_col = f"excess_u_node_{nres_idx + 1}"
+    total_col = f"total_u_node_{nres_idx + 1}"
 
     for j in range(1, nstep + 1):
         time = j * dtim
@@ -494,8 +509,8 @@ def run_p82_consolidation(params: dict) -> dict:
                 "U_av_s": round(float(uavs), 4),
                 "settlement_m": round(float(set_now), 6),
                 "settlement_mm": round(float(set_now * 1000.0), 2),
-                f"excess_u_node_{nres_idx + 1}": round(float(u_ex[nres_idx]), 4),
-                f"total_u_node_{nres_idx + 1}": round(float(u_hydro[nres_idx] + u_ex[nres_idx]), 4),
+                excess_col: round(float(u_ex[nres_idx]), 4),
+                total_col: round(float(u_hydro[nres_idx] + u_ex[nres_idx]), 4),
             })
 
     depths = np.concatenate([[0.0], np.cumsum(ell)])
@@ -511,6 +526,9 @@ def run_p82_consolidation(params: dict) -> dict:
         "settlement_final_m": float(sc - calc_u_and_set(u_ex)[1]),
         "a0": a0,
         "sc": sc,
+        "monitor_node": nres_idx + 1,
+        "excess_col": excess_col,
+        "total_col": total_col,
     }
 
 
@@ -636,7 +654,7 @@ if submitted:
         )
         st.pyplot(fig_mesh)
 
-        st.subheader("Soil Profile, Pore Pressure & Settlement Dashboard")
+        st.subheader("Soil Profile, Pore Pressure, Settlement & Monitor Node Dashboard")
         fig_dash = plot_dashboard(
             layers_df=layers_df,
             gwt_depth=float(gwt_depth),
@@ -650,6 +668,9 @@ if submitted:
             time_final=res["time_final"],
             settlement_final_m=res["settlement_final_m"],
             sc_m=res["sc"],
+            monitor_node=res["monitor_node"],
+            excess_col=res["excess_col"],
+            total_col=res["total_col"],
         )
         st.pyplot(fig_dash)
 
