@@ -653,7 +653,7 @@ def run_simulation(params: dict):
                             )
                         snph = math.sin(math.radians(phi))
                         dt = 4.0 * (1.0 + v) * (1.0 - 2.0 * v) / max(1.0, e * (1.0 - 2.0 * v + snph * snph))
-                        dt = min(dt, 0.02) * dt_scale
+                        dt = min(dt, 0.01) * dt_scale
                         dee = deemat(e, v)
 
                         _, _, g, gps = el_data[iel]
@@ -665,7 +665,7 @@ def run_simulation(params: dict):
                             sigma_inc = dee @ eps_el
                             stress = tensor[:, gp, iel] if ii == 1 else (tensor[:, gp, iel] + sigma_inc)
                             stress = np.nan_to_num(stress, nan=0.0, posinf=0.0, neginf=0.0)
-                            stress = np.clip(stress, -1e5, 1e5)
+                            stress = np.clip(stress, -1e4, 1e4)
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
 
@@ -673,18 +673,18 @@ def run_simulation(params: dict):
                             tau_2d = 0.5 * abs(float(stress[0]) - float(stress[1]))
                             c_floor = max(0.25, c)
                             f_eff = max(f, tau_eq - c_floor, tau_2d - c_floor)
-                            max_f_seen = max(max_f_seen, min(f_eff, 1e5))
+                            max_f_seen = max(max_f_seen, min(f_eff, 1e4))
 
                             if f_eff > 0.0 and not converged and iters < limit:
                                 inc_plastic_gp += 1
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
-                                flow = min(f_eff, 50.0) * (m1 * dq1 + m2 * dq2 + m3 * dq3)
-                                evp = np.clip((flow @ stress) * dt, -5e-3, 5e-3)
+                                flow = min(f_eff, 25.0) * (m1 * dq1 + m2 * dq2 + m3 * dq3)
+                                evp = np.clip((flow @ stress) * dt, -2e-3, 2e-3)
                                 evpt[:, gp, iel] += evp
                                 devp = dee @ evp
                                 bload += (devp @ bee) * det * wts[gp]
-                                stress = np.clip(stress - devp, -1e5, 1e5)
+                                stress = np.clip(stress - devp, -1e4, 1e4)
 
                             inc_stress[:, gp, iel] = np.nan_to_num(stress, nan=0.0, posinf=0.0, neginf=0.0)
 
@@ -697,7 +697,7 @@ def run_simulation(params: dict):
                     if inc_plastic_gp > 0 and iters < min(limit, 25) and stagnant_iters < 8:
                         converged = False
 
-                if not np.all(np.isfinite(inc_stress)) or float(np.max(np.abs(inc_stress))) >= 1e5:
+                if not np.all(np.isfinite(inc_stress)) or float(np.max(np.abs(inc_stress))) >= 1e4:
                     runaway_aborted = True
                     converged_all = False
                     break
@@ -714,9 +714,9 @@ def run_simulation(params: dict):
                             _, _, g, gps = el_data[iel]
                             eld = loads[g]
                             for gp, (_, _, _, _, bee) in enumerate(gps):
-                                tensor[:, gp, iel] = np.clip(tensor[:, gp, iel] + dee @ (bee @ eld), -1e5, 1e5)
+                                tensor[:, gp, iel] = np.clip(tensor[:, gp, iel] + dee @ (bee @ eld), -1e4, 1e4)
                     else:
-                        tensor[:, :, active_els] = np.clip(inc_stress[:, :, active_els], -1e5, 1e5)
+                        tensor[:, :, active_els] = np.clip(inc_stress[:, :, active_els], -1e4, 1e4)
                     break
 
             lift_iters_total += iters
@@ -794,8 +794,7 @@ def run_simulation(params: dict):
 
 
 def run_fos_sweep(base_params: dict, srf_values: list):
-    rows = []
-    baseline_disp = None
+    raw_rows = []
     sweep_params = dict(base_params)
     sweep_params["limit"] = min(int(base_params.get("limit", 500)), 60)
 
@@ -805,23 +804,28 @@ def run_fos_sweep(base_params: dict, srf_values: list):
     for idx, srf in enumerate(srf_values):
         p = apply_srf(sweep_params, srf)
         res = run_simulation(p)
-        max_totd = min(float(res["max_totd"]), 1e3)
-        if baseline_disp is None or abs(float(srf) - 1.0) < 1e-9:
-            baseline_disp = max(1e-12, max_totd)
-        ratio = max_totd / max(1e-12, baseline_disp)
+        raw_rows.append((float(srf), p, res))
+        progress.progress((idx + 1) / total)
+
+    baseline_row = next((r for s, _, r in raw_rows if abs(s - 1.0) < 1e-9), raw_rows[0][2])
+    baseline_disp = max(1e-12, float(baseline_row["max_totd"]))
+
+    rows = []
+    for srf, p, res in raw_rows:
+        max_totd = float(res["max_totd"])
+        ratio = max_totd / baseline_disp
         rows.append({
-            "SRF": round(float(srf), 3),
+            "SRF": round(srf, 3),
             "c_f_eff": round(p["c_f"], 2),
             "phi_f_eff": round(p["phi_f"], 2),
             "plastic_gp": res["plastic_gp_total"],
             "all_converged": res["all_converged"],
+            "aborted": res["runaway_aborted"],
             "first_failed_lift": res["first_failed_lift"] if res["first_failed_lift"] is not None else "-",
             "max_totd": round(max_totd, 6),
             "disp_ratio_vs_SRF1": round(ratio, 4),
-            "min_uy": round(max(float(res["min_uy"]), -1e3), 6),
+            "min_uy": round(float(res["min_uy"]), 6),
         })
-        progress.progress((idx + 1) / total)
-
     return rows
 
 
