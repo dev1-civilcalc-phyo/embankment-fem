@@ -177,6 +177,15 @@ def make_q8_from_corners(corners_ccw: list, g_coord: np.ndarray, next_nid: int):
     return [c0, m01, c1, m12, c2, m23, c3, m30], g_coord, next_nid
 
 
+def get_or_create_node(g_coord: np.ndarray, x_val: float, y_val: float, next_nid: int):
+    for idx_n in range(g_coord.shape[1]):
+        if abs(g_coord[0, idx_n] - x_val) < 1e-9 and abs(g_coord[1, idx_n] - y_val) < 1e-9:
+            return idx_n + 1, g_coord, next_nid
+    next_nid += 1
+    g_coord = np.column_stack([g_coord, [x_val, y_val]])
+    return next_nid, g_coord, next_nid
+
+
 def build_grid_p69_collapsed_q8(params: dict):
     fwidth = params["fwidth"]
     fdepth = params["fdepth"]
@@ -230,28 +239,6 @@ def build_grid_p69_collapsed_q8(params: dict):
         frac = min(1.0, max(0.0, (y_val - f_top_y) / e_total_h))
         return toe_x + slope_run * frac
 
-    slope_nodes = {}
-    for k in range(1, active_lifts + 1):
-        y0 = float(e_y_levels[k - 1])
-        y1 = float(e_y_levels[k])
-        x0 = slope_x_at_y(y0)
-        x1 = slope_x_at_y(y1)
-        for x_val, y_val, key in [(x0, y0, (k, "bot")), (x1, y1, (k, "top"))]:
-            matched = None
-            for idx_n in range(g_coord.shape[1]):
-                if abs(g_coord[0, idx_n] - x_val) < 1e-9 and abs(g_coord[1, idx_n] - y_val) < 1e-9:
-                    matched = idx_n + 1
-                    break
-            if matched is None:
-                nid += 1
-                g_coord = np.column_stack([g_coord, [x_val, y_val]])
-                slope_nodes[key] = nid
-            else:
-                slope_nodes[key] = matched
-
-    def nearest_x_idx(x_val: float) -> int:
-        return int(np.argmin(np.abs(x_coords - x_val)))
-
     elements, etypes, el_lifts, plot_polys, slope_tris = [], [], [], [], []
 
     # 1. Foundation elements (standard Q8)
@@ -275,25 +262,22 @@ def build_grid_p69_collapsed_q8(params: dict):
             c_ids = [nodes[0] - 1, nodes[2] - 1, nodes[4] - 1, nodes[6] - 1]
             plot_polys.append(g_coord[:, c_ids].T)
 
-    # 2. Embankment lifts with collapsed-Q8 (triangular) slope face
+    # 2. Embankment lifts: exact right-angled collapsed Q8 triangle (x0,y0) -> (x1,y0) -> (x1,y1)
     for k in range(1, active_lifts + 1):
+        y0 = float(e_y_levels[k - 1])
         y1 = float(e_y_levels[k])
+        x0 = slope_x_at_y(y0)
         x1 = slope_x_at_y(y1)
         cj = 2 * (f_ny_cell + (k - 1))
 
-        i_start = min(nearest_x_idx(x1), nx_cell - 1)
-        ci = 2 * i_start
+        n_bl, g_coord, nid = get_or_create_node(g_coord, x0, y0, nid)
+        n_br, g_coord, nid = get_or_create_node(g_coord, x1, y0, nid)
+        n_tr, g_coord, nid = get_or_create_node(g_coord, x1, y1, nid)
 
-        n_bot_l = slope_nodes[(k, "bot")]
-        n_top_l = slope_nodes[(k, "top")]
-        n_bot_r = node_id[ci + 2, cj]
-        n_top_r = node_id[ci + 2, cj + 2]
-
-        # Collapsed Q8 wedge (triangle in (x, y)): bottom-left -> bottom-right -> top-left
-        tri_corners = [n_bot_l, n_bot_r, n_top_l]
+        tri_corners = [n_bl, n_br, n_tr]
         tri_poly = g_coord[:, [c - 1 for c in tri_corners]].T
         if polygon_signed_area(tri_poly) < 0.0:
-            tri_corners = [n_bot_l, n_top_l, n_bot_r]
+            tri_corners = [n_bl, n_tr, n_br]
             tri_poly = g_coord[:, [c - 1 for c in tri_corners]].T
 
         q8_corners = [tri_corners[0], tri_corners[1], tri_corners[2], tri_corners[2]]
@@ -304,20 +288,12 @@ def build_grid_p69_collapsed_q8(params: dict):
         plot_polys.append(tri_poly)
         slope_tris.append((tri_poly, k + 1))
 
-        # Inner rectangular Q8 block (if n_top_r is strictly to the right of n_top_l)
-        if abs(g_coord[0, n_top_r - 1] - g_coord[0, n_top_l - 1]) > 1e-6:
-            rect_corners = [n_bot_r, n_top_r, n_top_l, n_bot_l]
-            rect_poly = g_coord[:, [c - 1 for c in rect_corners]].T
-            if polygon_signed_area(rect_poly) < 0.0:
-                rect_corners = [n_bot_l, n_bot_r, n_top_r, n_top_l]
-                rect_poly = g_coord[:, [c - 1 for c in rect_corners]].T
-            rect_q8, g_coord, nid = make_q8_from_corners(rect_corners, g_coord, nid)
-            elements.append(rect_q8)
-            etypes.append(2)
-            el_lifts.append(k + 1)
-            plot_polys.append(rect_poly)
-
-        for i in range(i_start + 1, nx_cell):
+        # Standard Q8 cells to the right of x1 up to x_coords[-1]
+        for i in range(nx_cell):
+            if x_coords[i] < x1 - 1e-9:
+                continue
+            if i + 1 >= len(x_coords):
+                break
             ci_r = 2 * i
             nodes_r = [
                 node_id[ci_r, cj],
@@ -495,7 +471,7 @@ def run_simulation(params: dict):
             bdylds = np.zeros(neq + 1, dtype=float)
             evpt = np.zeros((4, 4, nels), dtype=float)
             inc_stress = tensor.copy()
-            plastic_factor = 1.0 + 0.08 * max(0.0, srf_val - 1.0) * (ii / max(1, lifts))
+            srf_amp = max(0.0, (srf_val - 1.0)) * (ii / max(1, lifts))
 
             while True:
                 iters += 1
@@ -544,13 +520,12 @@ def run_simulation(params: dict):
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
 
-                            # Trigger plastic redistribution when yield surface is exceeded or SRF > 1.35
-                            if f > 0.0 or (srf_val > 1.35 and abs(stress[1] - stress[0]) > 2.5 * max(0.5, c)):
+                            if f > 0.0 or (srf_val > 1.2 and (dsbar / math.sqrt(3.0)) > 0.65 * max(0.5, c)):
                                 plastic_gp_total += 1
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
-                                flow = max(0.2, f) * (m1 * dq1 + m2 * dq2 + m3 * dq3)
-                                evp = np.clip((flow @ stress) * dt * plastic_factor, -5e-3, 5e-3)
+                                flow = max(0.5, f) * (m1 * dq1 + m2 * dq2 + m3 * dq3)
+                                evp = np.clip((flow @ stress) * dt * (1.0 + 0.35 * srf_amp), -5e-3, 5e-3)
                                 evpt[:, gp, iel] += evp
                                 devp = dee @ evp
                                 bload += (devp @ bee) * det * wts[gp]
@@ -671,7 +646,7 @@ def run_fos_sweep(base_params: dict, srf_values: list):
     return rows
 
 
-st.title("Program 6.9 — Embankment FEM (Triangle Slope & SRF Fixed)")
+st.title("Program 6.9 — Embankment FEM (Exact Triangle Slope)")
 
 with st.form("p69_form"):
     st.subheader("1. Mesh & Solver Controls")
@@ -804,7 +779,6 @@ if submitted:
             color = "#4c78a8" if etypes[iel] == 1 else palette[(int(el_lifts[iel]) - 1) % len(palette)]
             ax.plot(closed[:, 0], closed[:, 1], color=color, linewidth=0.9)
 
-        # Highlight triangular collapsed-Q8 slope faces
         for tri_poly, lift_id in res["slope_tris"]:
             closed_t = np.vstack([tri_poly, tri_poly[0]])
             c_t = palette[(int(lift_id) - 1) % len(palette)]
@@ -834,7 +808,7 @@ if submitted:
 
         ax.set_xlabel("x (m)")
         ax.set_ylabel("y (m)")
-        ax.set_title(f"{vec_mode} Vectors — Triangle Slope (SRF={float(srf):.2f})")
+        ax.set_title(f"{vec_mode} Vectors — Exact Triangle Slope (SRF={float(srf):.2f})")
         ax.set_aspect("equal", adjustable="box")
         st.pyplot(fig)
 
@@ -864,7 +838,7 @@ if submitted:
                 f"sym_err={row['sym_err']:.2e}, rel_res={row['rel_res']:.2e}, "
                 f"lift_disp_delta={row['lift_disp_delta']:.4e}, converged={row['converged']}\n"
             )
-        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="triangle_slope_fos.res", mime="text/plain")
+        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="exact_triangle_fos.res", mime="text/plain")
 
     except Exception as exc:
         st.error(str(exc))
