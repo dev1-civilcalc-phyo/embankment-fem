@@ -340,7 +340,7 @@ def run_simulation(params: dict):
             oldis = np.zeros(neq + 1, dtype=float)
             bdylds = np.zeros(neq + 1, dtype=float)
             evpt = np.zeros((4, 4, nels), dtype=float)
-            final_stress = tensor.copy()
+            inc_stress = tensor.copy()
 
             while True:
                 iters += 1
@@ -348,14 +348,14 @@ def run_simulation(params: dict):
                 loads[1:] = solve_sparse_safe(k_csr, (gravlo_inc + bdylds)[1:])
 
                 diff = float(np.max(np.abs(loads[1:] - oldis[1:])))
-                denom = max(1e-12, float(np.max(np.abs(loads[1:]))))
+                denom = max(1e-9, float(np.max(np.abs(loads[1:]))))
                 converged = (iters > 1) and (diff / denom <= tol)
                 if not params["use_plastic"]:
                     converged = True
 
                 oldis = loads.copy()
                 bdylds[:] = 0.0
-                final_stress = tensor.copy()
+                inc_stress = tensor.copy()
 
                 if params["use_plastic"] and not converged and iters < limit:
                     for iel in active_els:
@@ -391,9 +391,9 @@ def run_simulation(params: dict):
                                 evpt[:, gp, iel] += evp
                                 devp = dee @ evp
                                 bload += (devp @ bee) * det * wts[gp]
-                                stress = stress - 0.25 * devp
+                                stress = stress - devp
 
-                            final_stress[:, gp, iel] = stress
+                            inc_stress[:, gp, iel] = stress
 
                         for r in range(16):
                             gr = g[r]
@@ -404,7 +404,7 @@ def run_simulation(params: dict):
                     if not converged:
                         converged_all = False
                     if ii != 1:
-                        tensor[:, :, active_els] = final_stress[:, :, active_els]
+                        tensor[:, :, active_els] = inc_stress[:, :, active_els]
                     break
 
             lift_iters_total += iters
@@ -568,7 +568,6 @@ if submitted:
         mag = np.hypot(disp_xy[0], disp_xy[1])
         max_mag = float(np.max(mag))
         if max_mag > 0:
-            # Normalize arrows to visual grid spacing so vectors stay readable
             norm_u = (disp_xy[0] / max_mag) * 1.4 * float(vec_scale)
             norm_v = (disp_xy[1] / max_mag) * 1.4 * float(vec_scale)
             ax.quiver(
