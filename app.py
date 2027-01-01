@@ -316,7 +316,8 @@ def run_p82_consolidation(params: dict) -> dict:
     for iel in range(nels):
         et = int(etypes[iel]) - 1
         L = float(ell[iel])
-        k_el = float(k_vals[et]) / max(1e-12, gamw * L)
+        # FIXED: rod_km(L) already contains 1/L; do not divide by L again.
+        k_el = float(k_vals[et]) / max(1e-12, gamw)
         m_el = float(mv_vals[et])
         km = rod_km(L) * k_el
         if mass_mode == "Lumped":
@@ -587,3 +588,4 @@ if submitted:
 
     except Exception as exc:
         st.error(str(exc))
+
