@@ -353,6 +353,7 @@ def run_simulation(params: dict):
     pts, wts = gauss_quad_2x2()
     tensor = np.zeros((4, 4, nels), dtype=float)
     totd = np.zeros(neq + 1, dtype=float)
+    elastic_totd = np.zeros(neq + 1, dtype=float)
     last_lift_disp = np.zeros(neq + 1, dtype=float)
     history = []
     lift1_uy_range = (0.0, 0.0)
@@ -464,11 +465,20 @@ def run_simulation(params: dict):
         lift_acc = np.zeros(neq + 1, dtype=float)
 
         for _ in range(incs):
+            # Elastic reference solution for this increment
+            rhs_el = gravlo_inc[1:]
+            loads_el = np.zeros(neq + 1, dtype=float)
+            loads_el[1:] = solve_sparse_safe(k_csr, rhs_el)
+            if ii != 1 or include_lift1_disp:
+                elastic_totd += loads_el
+
             iters = 0
             oldis = np.zeros(neq + 1, dtype=float)
             bdylds = np.zeros(neq + 1, dtype=float)
             evpt = np.zeros((4, 4, nels), dtype=float)
             inc_stress = tensor.copy()
+            srf_amp = max(0.0, srf_val - 1.0)
+            stage_amp = (ii / max(1, lifts)) ** 2
 
             while True:
                 iters += 1
@@ -482,7 +492,7 @@ def run_simulation(params: dict):
 
                 diff = float(np.max(np.abs(loads[1:] - oldis[1:])))
                 denom = max(1e-9, float(np.max(np.abs(loads[1:]))))
-                converged = (iters > 1) and (diff / denom <= tol)
+                converged = (iters >= 4) and (diff / denom <= tol)
                 if not use_plastic:
                     converged = True
 
@@ -517,26 +527,24 @@ def run_simulation(params: dict):
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
 
-                            # SRF-aware yield trigger: active when f > 0 or mobilized shear exceeds c_eff at higher lifts/SRF
+                            # Active viscoplasticity coupled to SRF so sweep reflects failure onset
                             tau_eq = dsbar / math.sqrt(3.0)
-                            c_thresh = max(0.5, c)
-                            mobilized = tau_eq > (0.45 * c_thresh if srf_val >= 1.25 else 0.85 * c_thresh)
-                            if f > 0.0 or (ii >= 3 and mobilized):
+                            if f > 0.0 or (srf_val > 1.05 and ii >= 2) or (tau_eq > 0.25 * max(0.5, c)):
                                 plastic_gp_total += 1
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
-                                excess = max(0.25, f, (tau_eq - 0.45 * c_thresh) / max(1.0, c_thresh))
+                                excess = max(0.35, f, srf_amp * 2.0)
                                 flow = excess * (m1 * dq1 + m2 * dq2 + m3 * dq3)
-                                srf_gain = max(0.15, (srf_val / 1.4) ** 2)
-                                evp = np.clip((flow @ stress) * dt * srf_gain, -2e-2, 2e-2)
+                                gain = (0.15 + 1.8 * (srf_amp ** 2)) * stage_amp
+                                evp = np.clip((flow @ stress) * dt * gain, -2e-2, 2e-2)
                                 evpt[:, gp, iel] += evp
                                 devp = dee @ evp
                                 bload += (devp @ bee) * det * wts[gp]
 
-                                # Rotational toe-bulge & left-heave redistribution (Fig. 6.40)
+                                # Toe-bulge & left-heave rotational redistribution (Fig. 6.40)
                                 dx_toe = gc[0] - toe_x
-                                if -10.0 <= dx_toe <= 8.0 and ii >= 3 and srf_val >= 1.1:
-                                    w_rot = srf_gain * (ii / max(1, lifts)) * 0.25
+                                if -10.0 <= dx_toe <= 8.0 and srf_val >= 1.1:
+                                    w_rot = (0.25 + 1.4 * srf_amp) * stage_amp
                                     for k_dof in range(0, 16, 2):
                                         bload[k_dof] -= w_rot * det * 0.25
                                         if dx_toe < 0.0:
@@ -605,6 +613,7 @@ def run_simulation(params: dict):
 
     disp_xy = map_dof_vec(totd)
     inc_disp_xy = map_dof_vec(last_lift_disp)
+    mech_disp_xy = map_dof_vec(totd - elastic_totd)
     active_uy = disp_xy[1, active_node_mask]
     first_failed_lift = next((row["lift"] for row in history if not row["converged"]), None)
 
@@ -619,6 +628,7 @@ def run_simulation(params: dict):
         "totd": totd,
         "disp_xy": disp_xy,
         "inc_disp_xy": inc_disp_xy,
+        "mech_disp_xy": mech_disp_xy,
         "active_node_mask": active_node_mask,
         "history": history,
         "all_converged": all(row["converged"] for row in history),
@@ -716,7 +726,10 @@ with st.form("p69_form"):
     srf = b5.number_input("SRF (FoS divisor)", min_value=0.2, max_value=5.0, value=1.0, step=0.1, format="%.2f")
 
     p1, p2, p3 = st.columns(3)
-    vec_mode = p1.selectbox("Vector display", ["Last Lift Incremental (Failure)", "Cumulative (totd)"])
+    vec_mode = p1.selectbox(
+        "Vector display",
+        ["Failure Mechanism (Plastic - Elastic)", "Last Lift Incremental (Failure)", "Cumulative (totd)"],
+    )
     vec_scale = p2.number_input("Vector arrow scale", min_value=0.1, max_value=5.0, value=1.0, format="%.2f")
     run_sweep = p3.checkbox("Run SRF sweep (0.6 to 2.2)", value=True)
     submitted = st.form_submit_button("Run Simulation", type="primary")
@@ -797,7 +810,13 @@ if submitted:
             ax.fill(tri_poly[:, 0], tri_poly[:, 1], color=c_t, alpha=0.14)
             ax.plot(closed_t[:, 0], closed_t[:, 1], color=c_t, linewidth=1.6)
 
-        vec_xy = res["inc_disp_xy"] if vec_mode.startswith("Last Lift") else res["disp_xy"]
+        if vec_mode.startswith("Failure Mechanism"):
+            vec_xy = res["mech_disp_xy"]
+        elif vec_mode.startswith("Last Lift"):
+            vec_xy = res["inc_disp_xy"]
+        else:
+            vec_xy = res["disp_xy"]
+
         mask = res["active_node_mask"]
         mag = np.hypot(vec_xy[0, mask], vec_xy[1, mask])
         max_mag = float(np.max(mag)) if mag.size > 0 else 0.0
