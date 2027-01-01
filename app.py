@@ -84,10 +84,6 @@ def run_p82_consolidation(params: dict) -> dict:
     A_ff = A[free_idx, :][:, free_idx].tocsr()
     A_fb = A[free_idx, :][:, fixed_idx].tocsr() if fixed_idx.size > 0 else None
 
-    loads = init_press.copy()
-    for idx, val in fixed_map.items():
-        loads[idx] = val
-
     def calc_u_and_set(p_vec: np.ndarray):
         area = 0.0
         vol_comp = 0.0
@@ -100,7 +96,12 @@ def run_p82_consolidation(params: dict) -> dict:
             vol_comp += L * mv * p_avg
         return area, vol_comp
 
-    a0, sc = calc_u_and_set(loads)
+    # Fixed boundary overwrite မလုပ်ခင် initial pore pressure အပေါ်မှာ a0, sc တွက်သည်
+    a0, sc = calc_u_and_set(init_press)
+
+    loads = init_press.copy()
+    for idx, val in fixed_map.items():
+        loads[idx] = val
 
     rows = []
     press_final = loads.copy()
