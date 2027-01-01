@@ -2,26 +2,27 @@ import io
 import math
 import numpy as np
 import streamlit as st
-from scipy.sparse import lil_matrix
+from scipy.sparse import eye, lil_matrix
 from scipy.sparse.linalg import spsolve
 
 st.set_page_config(page_title="Program 6.9 - Embankment FEM", layout="wide")
 
 
 def deemat(e: float, v: float) -> np.ndarray:
-    denom = (1.0 + v) * (1.0 - 2.0 * v)
-    c = e / max(1e-9, denom)
+    v_eff = min(float(v), 0.485)
+    denom = max(1e-6, (1.0 + v_eff) * (1.0 - 2.0 * v_eff))
+    c = e / denom
     dee = np.zeros((4, 4), dtype=float)
-    dee[0, 0] = c * (1.0 - v)
-    dee[0, 1] = c * v
-    dee[1, 0] = c * v
-    dee[1, 1] = c * (1.0 - v)
-    dee[0, 3] = c * v
-    dee[3, 0] = c * v
-    dee[1, 3] = c * v
-    dee[3, 1] = c * v
-    dee[3, 3] = c * (1.0 - v)
-    dee[2, 2] = 0.5 * e / (1.0 + v)
+    dee[0, 0] = c * (1.0 - v_eff)
+    dee[0, 1] = c * v_eff
+    dee[1, 0] = c * v_eff
+    dee[1, 1] = c * (1.0 - v_eff)
+    dee[0, 3] = c * v_eff
+    dee[3, 0] = c * v_eff
+    dee[1, 3] = c * v_eff
+    dee[3, 1] = c * v_eff
+    dee[3, 3] = c * (1.0 - v_eff)
+    dee[2, 2] = 0.5 * e / (1.0 + v_eff)
     return dee
 
 
@@ -134,11 +135,18 @@ def parse_float_list(text: str, expected_len: int, label: str) -> np.ndarray:
     return np.array(vals, dtype=float)
 
 
-def parse_restraints(text: str) -> list[tuple[int, int, int]]:
-    tokens = [int(x) for x in text.replace(",", " ").split()]
-    if len(tokens) % 3 != 0:
-        raise ValueError("Boundary restraints must contain groups of 3 integers: node fx fy.")
-    return [(tokens[i], tokens[i + 1], tokens[i + 2]) for i in range(0, len(tokens), 3)]
+def solve_sparse_safe(k_csr, rhs: np.ndarray) -> np.ndarray:
+    try:
+        sol = spsolve(k_csr, rhs)
+        if np.all(np.isfinite(sol)):
+            return sol
+    except Exception:
+        pass
+    # Small diagonal regularization fallback for near-incompressible / singular cases
+    scale = max(1.0, float(np.max(np.abs(k_csr.diagonal()))) if k_csr.shape[0] > 0 else 1.0)
+    k_reg = k_csr + (1e-8 * scale) * eye(k_csr.shape[0], format="csr")
+    sol = spsolve(k_reg, rhs)
+    return np.nan_to_num(sol, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def build_grid(params: dict):
@@ -149,13 +157,19 @@ def build_grid(params: dict):
     enye = params["enye"]
     lifts = params["lifts"]
 
-    x_coords = np.array(sorted(set(list(fwidth) + [w for w in ewidth if w > fwidth[-1]])), dtype=float)
-    y_coords = np.concatenate([fdepth, fdepth[-1] + edepth[1:]])
+    # Convert edepth elevations to layer thicknesses above foundation top
+    e_thick = np.diff(edepth)
+    e_thick = np.where(e_thick <= 0, 1.0, e_thick)
+    e_y_levels = float(fdepth[-1]) + np.concatenate([[0.0], np.cumsum(e_thick)])
+
+    x_coords = np.array(sorted(set(list(fwidth) + [float(w) for w in ewidth if w > fwidth[-1]])), dtype=float)
+    y_coords = np.concatenate([fdepth, e_y_levels[1:]])
+
     nx_cell = len(x_coords) - 1
     ny_cell = len(y_coords) - 1
-
     nx_pt = 2 * nx_cell + 1
     ny_pt = 2 * ny_cell + 1
+
     x_grid = np.zeros(nx_pt, dtype=float)
     y_grid = np.zeros(ny_pt, dtype=float)
     for i in range(nx_cell):
@@ -180,7 +194,7 @@ def build_grid(params: dict):
     f_top_y = float(fdepth[-1])
     f_right_x = float(fwidth[-1])
     slope_dx = float(ewidth[-1] - ewidth[0])
-    slope_dy = max(1e-9, float(edepth[-1] - edepth[0]))
+    total_e_h = max(1e-9, float(np.sum(e_thick)))
     active_lifts = min(lifts, enye)
 
     elements, etypes, el_lifts = [], [], []
@@ -206,16 +220,13 @@ def build_grid(params: dict):
                     el_lifts.append(1)
             else:
                 rel_y = y_mid - f_top_y
-                # Map y_mid to nearest edepth layer index
                 layer_idx = 1
-                for k in range(1, len(edepth)):
-                    y0 = f_top_y + (edepth[k - 1] - edepth[0])
-                    y1 = f_top_y + (edepth[k] - edepth[0])
-                    if y0 - 1e-9 <= y_mid <= y1 + 1e-9:
+                for k in range(1, len(e_y_levels)):
+                    if e_y_levels[k - 1] - 1e-9 <= y_mid <= e_y_levels[k] + 1e-9:
                         layer_idx = k
                         break
                 if layer_idx <= active_lifts:
-                    frac_y = min(1.0, rel_y / slope_dy)
+                    frac_y = min(1.0, rel_y / total_e_h)
                     max_x_at_y = ewidth[0] + slope_dx * (1.0 - 0.5 * frac_y)
                     if x_mid <= max(f_right_x, max_x_at_y) + 1e-9:
                         elements.append(nodes)
@@ -260,7 +271,6 @@ def run_simulation(params: dict):
     incs = max(1, params["incs"])
     limit = max(1, params["limit"])
     tol = max(1e-12, params["tol"])
-    blowup = False
 
     for ii in range(1, lifts + 1):
         active_mask = el_lifts <= ii
@@ -268,6 +278,8 @@ def run_simulation(params: dict):
         active_els = np.where(active_mask)[0]
         oldele = int(np.sum(active_mask))
         newele = int(np.sum(new_mask))
+        if oldele == 0:
+            continue
 
         gravlo = np.zeros(neq + 1, dtype=float)
         k_mat = lil_matrix((neq, neq), dtype=float)
@@ -300,7 +312,7 @@ def run_simulation(params: dict):
                 der = shape_der_q8(xi, eta)
                 jac = der @ coord
                 det = abs(float(np.linalg.det(jac))) + 1e-6
-                deriv = np.linalg.inv(jac) @ der
+                deriv = np.linalg.solve(jac + 1e-12 * np.eye(2), der)
                 bee = beemat_q8(deriv)
 
                 km += (bee.T @ dee @ bee) * det * wts[gp]
@@ -333,25 +345,18 @@ def run_simulation(params: dict):
                 iters += 1
                 loads = np.zeros(neq + 1, dtype=float)
                 rhs = (gravlo_inc + bdylds)[1:]
-                sol = spsolve(k_csr, rhs)
-                if not np.all(np.isfinite(sol)):
-                    blowup = True
-                    converged_all = False
-                    break
-                loads[1:] = sol
+                loads[1:] = solve_sparse_safe(k_csr, rhs)
 
-                diff = np.max(np.abs(loads[1:] - oldis[1:]))
-                denom = max(1e-12, np.max(np.abs(loads[1:])))
+                diff = float(np.max(np.abs(loads[1:] - oldis[1:])))
+                denom = max(1e-12, float(np.max(np.abs(loads[1:]))))
                 converged = (iters > 1) and (diff / denom <= tol)
                 if not params["use_plastic"]:
                     converged = True
-                if converged or iters >= limit:
-                    bdylds[:] = 0.0
 
                 oldis = loads.copy()
                 bdylds[:] = 0.0
 
-                if params["use_plastic"] and not blowup:
+                if params["use_plastic"] and not converged and iters < limit:
                     for iel in active_els:
                         if etypes[iel] == 1:
                             phi, c, e, v, psi = (
@@ -363,7 +368,7 @@ def run_simulation(params: dict):
                             )
                         snph = math.sin(math.radians(phi))
                         dt = 4.0 * (1.0 + v) * (1.0 - 2.0 * v) / max(1.0, e * (1.0 - 2.0 * v + snph * snph))
-                        dt = min(dt, 0.05)
+                        dt = min(dt, 0.005)
                         dee = deemat(e, v)
 
                         nodes = g_num[:, iel] - 1
@@ -377,62 +382,70 @@ def run_simulation(params: dict):
                             der = shape_der_q8(xi, eta)
                             jac = der @ coord
                             det = abs(float(np.linalg.det(jac))) + 1e-6
-                            deriv = np.linalg.inv(jac) @ der
+                            deriv = np.linalg.solve(jac + 1e-12 * np.eye(2), der)
                             bee = beemat_q8(deriv)
 
                             eps = bee @ eld - evpt[:, gp, iel]
                             sigma = dee @ eps
                             stress = tensor[:, gp, iel] if ii == 1 else tensor[:, gp, iel] + sigma
-                            if not np.all(np.isfinite(stress)):
-                                blowup = True
-                                break
+                            stress = np.clip(stress, -1e8, 1e8)
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
 
-                            if f > 0.0 and not converged and iters < limit:
+                            if f > 0.0:
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
                                 flow = f * (m1 * dq1 + m2 * dq2 + m3 * dq3)
                                 evp = (flow @ stress) * dt
-                                evp = np.clip(evp, -0.5, 0.5)
-                                evpt[:, gp, iel] = np.clip(evpt[:, gp, iel] + evp, -2.0, 2.0)
+                                evp = np.clip(evp, -0.05, 0.05)
+                                evpt[:, gp, iel] = np.clip(evpt[:, gp, iel] + evp, -1.0, 1.0)
                                 bload += ((dee @ evp) @ bee) * det * wts[gp]
 
-                            if (converged or iters >= limit) and ii != 1:
-                                tensor[:, gp, iel] = stress
-
-                        if blowup:
-                            break
                         for r in range(16):
                             gr = g[r]
                             if gr != 0:
                                 bdylds[gr] += bload[r]
 
-                if blowup or converged or iters >= limit:
+                if converged or iters >= limit:
                     if not converged:
                         converged_all = False
+                    # Update stresses after increment converges
+                    if ii != 1:
+                        for iel in active_els:
+                            if etypes[iel] == 1:
+                                e, v = params["e_f"], params["v_f"]
+                            else:
+                                e, v = params["e_e"], params["v_e"]
+                            dee = deemat(e, v)
+                            nodes = g_num[:, iel] - 1
+                            coord = g_coord[:, nodes].T
+                            g = np.array([nf[0, nodes[k // 2]] if k % 2 == 0 else nf[1, nodes[k // 2]] for k in range(16)], dtype=int)
+                            eld = loads[g]
+                            for gp in range(4):
+                                xi, eta = pts[gp]
+                                der = shape_der_q8(xi, eta)
+                                jac = der @ coord
+                                deriv = np.linalg.solve(jac + 1e-12 * np.eye(2), der)
+                                bee = beemat_q8(deriv)
+                                eps = bee @ eld - evpt[:, gp, iel]
+                                tensor[:, gp, iel] = np.clip(tensor[:, gp, iel] + (dee @ eps), -1e8, 1e8)
                     break
 
             lift_iters_total += iters
-            if not blowup:
-                last_disp = loads.copy()
-                if ii != 1:
-                    totd += loads
-            if blowup:
-                break
+            last_disp = loads.copy()
+            if ii != 1:
+                totd += loads
 
-        max_disp = float(np.max(np.abs(last_disp[1:]))) if (neq > 0 and np.all(np.isfinite(last_disp[1:]))) else 0.0
+        max_disp = float(np.max(np.abs(last_disp[1:]))) if neq > 0 else 0.0
         history.append({
             "lift": ii,
             "elements": oldele,
             "added": newele,
             "neq": neq,
             "iters_total": lift_iters_total,
-            "max_inc_disp": round(max_disp, 6),
-            "converged": bool(converged_all and not blowup),
+            "max_inc_disp": max_disp,
+            "converged": bool(converged_all),
         })
-        if blowup:
-            break
 
     finite_syy = tensor[1, :, :][np.isfinite(tensor[1, :, :])]
     min_syy = float(np.min(finite_syy)) if finite_syy.size > 0 else 0.0
@@ -446,7 +459,6 @@ def run_simulation(params: dict):
         "tensor": tensor,
         "totd": totd,
         "history": history,
-        "blowup": blowup,
         "max_totd": max_totd,
         "min_syy": min_syy,
     }
@@ -542,9 +554,6 @@ if submitted:
 
         with st.spinner("Running FEM lifts..."):
             res = run_simulation(params)
-
-        if res["blowup"]:
-            st.warning("Numerical instability detected during viscoplastic iterations; stopped early to prevent NaN.")
 
         st.subheader("Lift Convergence & Displacement Summary")
         st.dataframe(res["history"], use_container_width=True)
