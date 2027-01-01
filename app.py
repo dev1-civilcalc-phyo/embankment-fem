@@ -323,6 +323,148 @@ def apply_srf(params: dict, srf: float) -> dict:
     return p
 
 
+def build_gp_diagnostics(params: dict, tensor: np.ndarray, etypes: np.ndarray, el_lifts: np.ndarray):
+    rows = []
+    f_mc_all, f_eff_all, tau_eq_all, tau_2d_all = [], [], [], []
+    for iel in range(tensor.shape[2]):
+        if etypes[iel] == 1:
+            phi, c = params["phi_f"], params["c_f"]
+        else:
+            phi, c = params["phi_e"], params["c_e"]
+        c_floor = max(0.25, float(c))
+        for gp in range(4):
+            st_gp = tensor[:, gp, iel]
+            sigm, dsbar, lode_theta = invar(st_gp)
+            f_mc = mocouf(phi, c, sigm, dsbar, lode_theta)
+            tau_eq = dsbar / math.sqrt(3.0)
+            tau_2d = 0.5 * abs(float(st_gp[0]) - float(st_gp[1]))
+            f_eff = max(f_mc, tau_eq - c_floor, tau_2d - c_floor)
+            f_mc_all.append(f_mc)
+            f_eff_all.append(f_eff)
+            tau_eq_all.append(tau_eq)
+            tau_2d_all.append(tau_2d)
+            rows.append({
+                "el": iel + 1,
+                "lift": int(el_lifts[iel]),
+                "gp": gp + 1,
+                "sxx": round(float(st_gp[0]), 2),
+                "syy": round(float(st_gp[1]), 2),
+                "txy": round(float(st_gp[2]), 2),
+                "tau_eq": round(float(tau_eq), 2),
+                "tau_2d": round(float(tau_2d), 2),
+                "f_mc": round(float(f_mc), 3),
+                "f_eff": round(float(f_eff), 3),
+            })
+    rows.sort(key=lambda r: r["f_eff"], reverse=True)
+    summary = {
+        "gp_count": len(rows),
+        "gp_f_eff_pos": sum(1 for v in f_eff_all if v > 0.0),
+        "min_f_mc": float(min(f_mc_all)) if f_mc_all else 0.0,
+        "max_f_mc": float(max(f_mc_all)) if f_mc_all else 0.0,
+        "min_f_eff": float(min(f_eff_all)) if f_eff_all else 0.0,
+        "max_f_eff": float(max(f_eff_all)) if f_eff_all else 0.0,
+        "max_tau_eq": float(max(tau_eq_all)) if tau_eq_all else 0.0,
+        "max_tau_2d": float(max(tau_2d_all)) if tau_2d_all else 0.0,
+    }
+    return summary, rows[:15]
+
+
+def run_small_sanity_sweep(base_c: float = 14.0, gamma: float = 20.0, k0: float = 0.5):
+    nx, ny = 4, 2
+    xs = np.linspace(0.0, 8.0, 2 * nx + 1)
+    ys = np.linspace(0.0, 4.0, 2 * ny + 1)
+    nid = np.arange(1, len(xs) * len(ys) + 1).reshape(len(ys), len(xs))
+    coords = np.array([[x, y] for y in ys for x in xs], dtype=float).T
+
+    els = []
+    for j in range(ny):
+        for i in range(nx):
+            r, c = 2 * j, 2 * i
+            els.append([
+                nid[r, c], nid[r, c + 1], nid[r, c + 2], nid[r + 1, c + 2],
+                nid[r + 2, c + 2], nid[r + 2, c + 1], nid[r + 2, c], nid[r + 1, c],
+            ])
+    g_num = np.array(els, dtype=int).T
+
+    nn = coords.shape[1]
+    nf = np.ones((2, nn), dtype=int)
+    for j_idx in range(nn):
+        x, y = coords[0, j_idx], coords[1, j_idx]
+        if math.isclose(y, 0.0):
+            nf[:, j_idx] = 0
+        elif math.isclose(x, 0.0) or math.isclose(x, 8.0):
+            nf[0, j_idx] = 0
+
+    neq = 0
+    for j_idx in range(nn):
+        for i_idx in range(2):
+            if nf[i_idx, j_idx] != 0:
+                neq += 1
+                nf[i_idx, j_idx] = neq
+
+    dee = deemat(1.0e5, 0.30)
+    pts, wts = gauss_quad_2x2()
+    k_mat = lil_matrix((neq, neq), dtype=float)
+    loads = np.zeros(neq + 1, dtype=float)
+
+    el_cache = []
+    for iel in range(g_num.shape[1]):
+        nodes = g_num[:, iel] - 1
+        coord = coords[:, nodes].T
+        g = np.array([nf[0, nodes[k // 2]] if k % 2 == 0 else nf[1, nodes[k // 2]] for k in range(16)])
+        km = np.zeros((16, 16))
+        eld = np.zeros(16)
+        gps = []
+        for gp in range(4):
+            xi, eta = pts[gp]
+            fun = shape_fun_q8(xi, eta)
+            gc = fun @ coord
+            der = shape_der_q8(xi, eta)
+            jac = der @ coord
+            det = max(1e-7, abs(float(np.linalg.det(jac))))
+            bee = beemat_q8(np.linalg.solve(jac, der))
+            km += (bee.T @ dee @ bee) * det * wts[gp]
+            for k in range(1, 16, 2):
+                eld[k] += fun[k // 2] * det * wts[gp]
+            gps.append((gc, det, bee))
+        for r in range(16):
+            if g[r] == 0:
+                continue
+            x_node = coords[0, nodes[r // 2]]
+            factor = 2.5 if (r % 2 == 1 and x_node >= 4.0) else 1.0
+            loads[g[r]] -= eld[r] * gamma * factor
+            for c_i in range(16):
+                if g[c_i] != 0:
+                    k_mat[g[r] - 1, g[c_i] - 1] += km[r, c_i]
+        el_cache.append((nodes, g, gps))
+
+    disp = np.zeros(neq + 1)
+    disp[1:] = solve_sparse_safe(k_mat.tocsr(), loads[1:])
+
+    out_rows = []
+    for srf in (0.6, 1.0, 1.4, 1.8, 2.2, 3.0, 5.0):
+        c_eff = base_c / srf
+        f_vals, tau_vals = [], []
+        for _, g, gps in el_cache:
+            eld = disp[g]
+            for gp, (gc, _, bee) in enumerate(gps):
+                syy0 = -1.0 * max(0.0, 4.0 - gc[1]) * gamma
+                stress = np.array([k0 * syy0, syy0, 0.0, k0 * syy0]) + dee @ (bee @ eld)
+                _, dsbar = invar(stress)
+                tau_eq = dsbar / math.sqrt(3.0)
+                tau_vals.append(tau_eq)
+                f_vals.append(tau_eq - c_eff)
+        out_rows.append({
+            "SRF": srf,
+            "c_eff": round(c_eff, 2),
+            "max_u": round(float(np.max(np.abs(disp[1:]))), 6),
+            "max_tau_eq": round(float(max(tau_vals)), 2),
+            "max_f": round(float(max(f_vals)), 3),
+            "plastic_gp": sum(1 for f in f_vals if f > 0.0),
+        })
+    return out_rows
+
+
 def run_simulation(params: dict):
     g_coord, g_num, etypes, el_lifts, f_top_y, plot_polys, slope_tris = build_grid_p69_collapsed_q8(params)
     nn_total = g_coord.shape[1]
@@ -517,7 +659,6 @@ def run_simulation(params: dict):
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
 
-                            # Combine Mohr-Coulomb, deviatoric shear, and 2D Mohr circle radius so SRF sweep responds
                             tau_eq = dsbar / math.sqrt(3.0)
                             tau_2d = 0.5 * abs(float(stress[0]) - float(stress[1]))
                             c_floor = max(0.25, c)
@@ -713,13 +854,11 @@ with st.form("p69_form"):
     include_lift1_disp = b4.checkbox("Include Lift 1 in totd", value=False)
     srf = b5.number_input("SRF (FoS divisor)", min_value=0.2, max_value=5.0, value=1.0, step=0.1, format="%.2f")
 
-    p1, p2, p3 = st.columns(3)
-    vec_mode = p1.selectbox(
-        "Vector display",
-        ["Last Lift Incremental (Failure)", "Cumulative (totd)"],
-    )
+    p1, p2, p3, p4 = st.columns(4)
+    vec_mode = p1.selectbox("Vector display", ["Last Lift Incremental (Failure)", "Cumulative (totd)"])
     vec_scale = p2.number_input("Vector arrow scale", min_value=0.1, max_value=5.0, value=1.0, format="%.2f")
     run_sweep = p3.checkbox("Run SRF sweep (0.6 to 2.2)", value=True)
+    show_debug = p4.checkbox("Show Stress & Yield Debug", value=True)
     submitted = st.form_submit_button("Run Simulation", type="primary")
 
 if submitted:
@@ -841,6 +980,22 @@ if submitted:
             ax_s.set_title("Displacement vs SRF (Failure Onset Check)")
             ax_s.grid(True, linestyle="--", alpha=0.4)
             st.pyplot(fig_s)
+
+        if show_debug:
+            st.divider()
+            st.subheader("Debug: Gauss Point Stress, Yield & 4x2 Sanity Sweep")
+            diag_summary, top_gps = build_gp_diagnostics(eff_params, res["tensor"], res["etypes"], res["el_lifts"])
+            st.text(
+                f"GP count={diag_summary['gp_count']} | f_eff>0={diag_summary['gp_f_eff_pos']} | "
+                f"f_mc=[{diag_summary['min_f_mc']:.3f}, {diag_summary['max_f_mc']:.3f}] | "
+                f"f_eff=[{diag_summary['min_f_eff']:.3f}, {diag_summary['max_f_eff']:.3f}] | "
+                f"max_tau_eq={diag_summary['max_tau_eq']:.2f} | max_tau_2d={diag_summary['max_tau_2d']:.2f}"
+            )
+            st.dataframe(top_gps, use_container_width=True)
+
+            st.caption("Standalone 4x2 Q8 sanity check (c_eff = c_f / SRF, gamma = gamma_f, k0 = 0.5)")
+            small_rows = run_small_sanity_sweep(base_c=float(c_f), gamma=float(gama_f), k0=0.5)
+            st.dataframe(small_rows, use_container_width=True)
 
         buf = io.StringIO()
         buf.write(summary_text + "\n")
