@@ -150,28 +150,32 @@ def solve_sparse_safe(k_csr: csr_matrix, rhs: np.ndarray) -> np.ndarray:
     return np.nan_to_num(sol, nan=0.0, posinf=0.0, neginf=0.0)
 
 
-def orient_q8_ccw(nodes: list, g_coord: np.ndarray) -> list:
-    pts, _ = gauss_quad_2x2()
-    coord = g_coord[:, np.array(nodes, dtype=int) - 1].T
-    dets = [float(np.linalg.det(shape_der_q8(xi, eta) @ coord)) for xi, eta in pts]
-    if min(dets) >= -1e-9:
-        return nodes
-    # Try reversing edge traversal while keeping Q8 corner/midside roles:
-    # (0,1,2,3,4,5,6,7) -> (0,7,6,5,4,3,2,1) or corner-rotations
-    candidates = [
-        [nodes[0], nodes[7], nodes[6], nodes[5], nodes[4], nodes[3], nodes[2], nodes[1]],
-        [nodes[2], nodes[1], nodes[0], nodes[7], nodes[6], nodes[5], nodes[4], nodes[3]],
-        [nodes[6], nodes[5], nodes[4], nodes[3], nodes[2], nodes[1], nodes[0], nodes[7]],
-    ]
-    best = nodes
-    best_min = min(dets)
-    for cand in candidates:
-        c_coord = g_coord[:, np.array(cand, dtype=int) - 1].T
-        c_dets = [float(np.linalg.det(shape_der_q8(xi, eta) @ c_coord)) for xi, eta in pts]
-        if min(c_dets) > best_min:
-            best_min = min(c_dets)
-            best = cand
-    return best
+def polygon_signed_area(pts_xy: np.ndarray) -> float:
+    x = pts_xy[:, 0]
+    y = pts_xy[:, 1]
+    return 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+
+
+def mid_node_id(g_coord: np.ndarray, n_a: int, n_b: int, next_nid: int):
+    pa = g_coord[:, n_a - 1]
+    pb = g_coord[:, n_b - 1]
+    pm = 0.5 * (pa + pb)
+    for idx_n in range(g_coord.shape[1]):
+        if abs(g_coord[0, idx_n] - pm[0]) < 1e-9 and abs(g_coord[1, idx_n] - pm[1]) < 1e-9:
+            return idx_n + 1, g_coord, next_nid
+    next_nid += 1
+    g_coord = np.column_stack([g_coord, pm])
+    return next_nid, g_coord, next_nid
+
+
+def make_q8_from_corners(corners_ccw: list, g_coord: np.ndarray, next_nid: int):
+    c0, c1, c2, c3 = corners_ccw
+    m01, g_coord, next_nid = mid_node_id(g_coord, c0, c1, next_nid)
+    m12, g_coord, next_nid = mid_node_id(g_coord, c1, c2, next_nid)
+    m23, g_coord, next_nid = mid_node_id(g_coord, c2, c3, next_nid)
+    m30, g_coord, next_nid = mid_node_id(g_coord, c3, c0, next_nid)
+    nodes = [c0, m01, c1, m12, c2, m23, c3, m30]
+    return nodes, g_coord, next_nid
 
 
 def build_grid_p69_sloped(params: dict):
@@ -210,15 +214,14 @@ def build_grid_p69_sloped(params: dict):
 
     node_id = np.zeros((nx_pt, ny_pt), dtype=int)
     coords = []
-    nid = 1
+    nid = 0
     for j in range(ny_pt):
         for i in range(nx_pt):
+            nid += 1
             node_id[i, j] = nid
             coords.append([x_grid[i], y_grid[j]])
-            nid += 1
     g_coord = np.array(coords, dtype=float).T
 
-    f_right_x = float(fwidth[-1])
     toe_x = float(ewidth[0])
     active_lifts = min(lifts, enye)
 
@@ -232,15 +235,9 @@ def build_grid_p69_sloped(params: dict):
     for k in range(1, active_lifts + 1):
         y0 = float(e_y_levels[k - 1])
         y1 = float(e_y_levels[k])
-        ym = 0.5 * (y0 + y1)
         x0 = slope_x_at_y(y0)
-        xm = slope_x_at_y(ym)
         x1 = slope_x_at_y(y1)
-        for x_val, y_val, key in [
-            (x0, y0, (k, "bot")),
-            (xm, ym, (k, "mid")),
-            (x1, y1, (k, "top")),
-        ]:
+        for x_val, y_val, key in [(x0, y0, (k, "bot")), (x1, y1, (k, "top"))]:
             matched = None
             for idx_n in range(g_coord.shape[1]):
                 if abs(g_coord[0, idx_n] - x_val) < 1e-9 and abs(g_coord[1, idx_n] - y_val) < 1e-9:
@@ -258,7 +255,7 @@ def build_grid_p69_sloped(params: dict):
 
     elements, etypes, el_lifts, plot_polys = [], [], [], []
 
-    # 1. Foundation elements
+    # 1. Foundation elements (standard Q8)
     f_ny_cell = len(fdepth) - 1
     for j in range(f_ny_cell):
         for i in range(nx_cell):
@@ -273,14 +270,13 @@ def build_grid_p69_sloped(params: dict):
                 node_id[ci, cj + 2],
                 node_id[ci, cj + 1],
             ]
-            nodes = orient_q8_ccw(nodes, g_coord)
             elements.append(nodes)
             etypes.append(1)
             el_lifts.append(1)
             c_ids = [nodes[0] - 1, nodes[2] - 1, nodes[4] - 1, nodes[6] - 1]
             plot_polys.append(g_coord[:, c_ids].T)
 
-    # 2. Embankment lifts with 2:1 slope
+    # 2. Embankment lifts with 2:1 slope (CCW corners + exact midside nodes)
     for k in range(1, active_lifts + 1):
         y0 = float(e_y_levels[k - 1])
         y1 = float(e_y_levels[k])
@@ -292,26 +288,21 @@ def build_grid_p69_sloped(params: dict):
         ci = 2 * i_start
 
         n_bot_l = slope_nodes[(k, "bot")]
-        n_mid_l = slope_nodes[(k, "mid")]
         n_top_l = slope_nodes[(k, "top")]
         n_bot_r = node_id[ci + 2, cj]
-        n_mid_r = node_id[ci + 2, cj + 1]
         n_top_r = node_id[ci + 2, cj + 2]
-        n_bot_m = node_id[ci + 1, cj] if abs(x_coords[i_start] - x0) < 1e-9 else n_bot_l
-        n_top_m = node_id[ci + 1, cj + 2]
 
-        # Ensure bottom-left x <= bottom-right x and top-left x <= top-right x
-        slope_q8 = [n_bot_l, n_bot_m, n_bot_r, n_mid_r, n_top_r, n_top_m, n_top_l, n_mid_l]
-        slope_q8 = orient_q8_ccw(slope_q8, g_coord)
+        corners_ccw = [n_bot_l, n_bot_r, n_top_r, n_top_l]
+        poly_xy = g_coord[:, [c - 1 for c in corners_ccw]].T
+        if polygon_signed_area(poly_xy) < 0.0:
+            corners_ccw = [n_top_l, n_bot_l, n_bot_r, n_top_r]
+            poly_xy = g_coord[:, [c - 1 for c in corners_ccw]].T
+
+        slope_q8, g_coord, nid = make_q8_from_corners(corners_ccw, g_coord, nid)
         elements.append(slope_q8)
         etypes.append(2)
         el_lifts.append(k + 1)
-        plot_polys.append(np.array([
-            g_coord[:, n_bot_l - 1],
-            g_coord[:, n_bot_r - 1],
-            g_coord[:, n_top_r - 1],
-            g_coord[:, n_top_l - 1],
-        ]))
+        plot_polys.append(poly_xy)
 
         for i in range(i_start + 1, nx_cell):
             ci_r = 2 * i
@@ -325,7 +316,6 @@ def build_grid_p69_sloped(params: dict):
                 node_id[ci_r, cj + 2],
                 node_id[ci_r, cj + 1],
             ]
-            nodes_r = orient_q8_ccw(nodes_r, g_coord)
             elements.append(nodes_r)
             etypes.append(2)
             el_lifts.append(k + 1)
@@ -379,7 +369,7 @@ def run_simulation(params: dict):
     use_plastic = bool(params["use_plastic"])
 
     el_data = []
-    neg_det_els = 0
+    neg_det_indices = []
     for iel in range(nels):
         nodes = g_num[:, iel] - 1
         coord = g_coord[:, nodes].T
@@ -393,7 +383,7 @@ def run_simulation(params: dict):
             der = shape_der_q8(xi, eta)
             jac = der @ coord
             det_raw = float(np.linalg.det(jac))
-            if det_raw < -1e-9:
+            if det_raw <= 1e-12:
                 el_neg = True
             det = max(1e-7, abs(det_raw))
             try:
@@ -403,7 +393,7 @@ def run_simulation(params: dict):
             bee = beemat_q8(deriv)
             gps.append((fun, gc, det, det_raw, bee))
         if el_neg:
-            neg_det_els += 1
+            neg_det_indices.append(iel + 1)
         el_data.append((nodes, coord, g, gps))
 
     min_det_raw = min(gp[3] for _, _, _, gps in el_data for gp in gps)
@@ -602,7 +592,7 @@ def run_simulation(params: dict):
         "disp_xy": disp_xy,
         "active_node_mask": active_node_mask,
         "history": history,
-        "neg_det_els": neg_det_els,
+        "neg_det_indices": neg_det_indices,
         "lift1_uy_range": lift1_uy_range,
         "min_det_raw": min_det_raw,
         "max_totd": float(np.max(np.abs(totd))),
@@ -613,8 +603,8 @@ def run_simulation(params: dict):
     }
 
 
-st.title("Program 6.9 — Embankment FEM (Fixed)")
-st.write("2:1 slope orientation, Lift 5 viscoplastic convergence limit, နှင့် incremental displacement check ပြင်ဆင်ပြီး။")
+st.title("Program 6.9 — Embankment FEM (CCW Slope Fixed)")
+st.write("2:1 slope Q8 element တွေရဲ့ corner/midside ordering ကို CCW မှန်အောင် ပြင်ဆင်ပြီး ဖြစ်ပါတယ်။")
 
 with st.form("p69_form"):
     st.subheader("1. Mesh & Solver Controls")
@@ -627,9 +617,9 @@ with st.form("p69_form"):
 
     c6, c7, c8, c9, c10, c11 = st.columns(6)
     lifts = c6.number_input("lifts", min_value=1, max_value=10, value=5, step=1)
-    incs = c7.number_input("incs", min_value=1, value=1, step=1)
+    incs = c7.number_input("incs", min_value=1, value=10, step=1)
     limit = c8.number_input("limit (max iters)", min_value=1, value=1500, step=50)
-    tol = c9.number_input("tol", min_value=1e-7, max_value=1e-1, value=1e-3, format="%.6f")
+    tol = c9.number_input("tol", min_value=1e-7, max_value=1e-1, value=5e-3, format="%.6f")
     k0 = c10.number_input("k0", value=1.0, format="%.4f")
     dt_scale = c11.number_input("dt_scale", min_value=0.05, max_value=2.0, value=0.5, format="%.2f")
 
@@ -714,9 +704,10 @@ if submitted:
         st.subheader("Lift Convergence & Residual Summary")
         st.dataframe(res["history"], use_container_width=True)
 
+        neg_info = ", ".join(map(str, res["neg_det_indices"])) if res["neg_det_indices"] else "none"
         summary_text = "\n".join([
             f"Mode: {'Viscoplastic' if use_plastic else 'Elastic Stage Check'}",
-            f"Total active elements: {res['g_num'].shape[1]} (negative det(J) elements: {res['neg_det_els']})",
+            f"Total active elements: {res['g_num'].shape[1]} (negative det(J) elements: {len(res['neg_det_indices'])} [{neg_info}])",
             f"Total generated nodes: {res['g_coord'].shape[1]}",
             f"Min raw Jacobian det(J): {res['min_det_raw']:.6e}",
             f"Lift 1 uy range (min / max): {res['lift1_uy_range'][0]:.6e} / {res['lift1_uy_range'][1]:.6e}",
@@ -774,7 +765,7 @@ if submitted:
                 f"sym_err={row['sym_err']:.2e}, rel_res={row['rel_res']:.2e}, "
                 f"lift_disp_delta={row['lift_disp_delta']:.4e}, converged={row['converged']}\n"
             )
-        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="slope_fixed.res", mime="text/plain")
+        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="slope_ccw_fixed.res", mime="text/plain")
 
     except Exception as exc:
         st.error(str(exc))
