@@ -32,7 +32,7 @@ def rod_mm(length: float) -> np.ndarray:
     return (length / 6.0) * np.array([[2.0, 1.0], [1.0, 2.0]], dtype=float)
 
 
-def terzaghi_u_tv(tv: np.ndarray, n_terms: int = 100) -> np.ndarray:
+def terzaghi_u_tv(tv: np.ndarray, n_terms: int = 200) -> np.ndarray:
     """Terzaghi 1D consolidation average degree U(Tv) for uniform initial excess pore pressure."""
     tv_arr = np.asarray(tv, dtype=float)
     u = np.ones_like(tv_arr, dtype=float)
@@ -97,19 +97,22 @@ def compute_hydrostatic_u(depths: np.ndarray, gwt_depth: float, gamw: float) -> 
     return np.maximum(0.0, (depths - float(gwt_depth)) * float(gamw))
 
 
-def compute_equivalent_cv(layers_df: pd.DataFrame, gamw: float) -> float:
-    """Thickness-weighted average cv for reference comparison on multi-layer profiles."""
+def compute_equivalent_cv(layers_df: pd.DataFrame, gamw: float, mode: str = "Thickness-weighted") -> float:
     total_h = float(layers_df["thickness_m"].sum())
     if total_h <= 0.0:
         return 1e-8
-    weighted_sum = 0.0
-    for _, row in layers_df.iterrows():
-        h = float(row["thickness_m"])
-        k = float(row["k_m_s"])
-        mv = float(row["mv_1_kpa"])
-        cv = k / max(1e-18, gamw * mv)
-        weighted_sum += h * cv
-    return weighted_sum / total_h
+    h_arr = layers_df["thickness_m"].to_numpy(dtype=float)
+    k_arr = layers_df["k_m_s"].to_numpy(dtype=float)
+    mv_arr = layers_df["mv_1_kpa"].to_numpy(dtype=float)
+    cv_arr = k_arr / np.maximum(1e-18, gamw * mv_arr)
+
+    if mode == "Harmonic cv":
+        return float(total_h / np.sum(h_arr / np.maximum(1e-18, cv_arr)))
+    if mode == "Equivalent k_harm / mv_avg":
+        k_harm = float(total_h / np.sum(h_arr / np.maximum(1e-18, k_arr)))
+        mv_avg = float(np.sum(h_arr * mv_arr) / total_h)
+        return float(k_harm / max(1e-18, gamw * mv_avg))
+    return float(np.sum(h_arr * cv_arr) / total_h)
 
 
 def plot_dashboard(
@@ -133,7 +136,6 @@ def plot_dashboard(
         1, 3, figsize=(15.5, 5.2), gridspec_kw={"width_ratios": [1.15, 1.0, 1.15]}
     )
 
-    # 1. Soil Profile Cross Section
     z_top = 0.0
     for idx, row in layers_df.reset_index(drop=True).iterrows():
         h = float(row["thickness_m"])
@@ -198,7 +200,6 @@ def plot_dashboard(
     ax_sec.set_title("Soil Profile Cross Section")
     ax_sec.grid(True, axis="y", linestyle=":", alpha=0.4)
 
-    # 2. Pore Pressure vs Depth
     ax_u.plot(u_hydro, depths, linestyle="-.", color="#0066cc", linewidth=1.6, label="Hydrostatic u_hydro")
     ax_u.plot(u_excess_init, depths, linestyle="--", color="#b22222", linewidth=1.4, label="Initial Excess Δu_0")
     ax_u.plot(u_excess_profile, depths, marker="o", markersize=3.2, color="#1f77b4", label="Profile Excess Δu")
@@ -209,7 +210,6 @@ def plot_dashboard(
     ax_u.grid(True, linestyle="--", alpha=0.4)
     ax_u.legend(loc="best", fontsize=7.8)
 
-    # 3. Settlement vs Time (mm) + U_av_s (%)
     if not history_df.empty:
         t_days = history_df["time_days"].to_numpy(dtype=float)
         s_mm = history_df["settlement_m"].to_numpy(dtype=float) * 1000.0
@@ -253,7 +253,6 @@ def plot_terzaghi_comparison(history_df: pd.DataFrame, total_h: float, drainage_
     u_fem = history_df["U_av_s"].to_numpy(dtype=float)
     u_terz = terzaghi_u_tv(tv_vals)
 
-    # Left: U vs Tv (exact reference curve + FEM points)
     tv_grid = np.logspace(-3, 0.4, 200)
     ax1.plot(tv_grid, terzaghi_u_tv(tv_grid), color="#111111", linewidth=2.0, label="Terzaghi Analytical U(Tv)")
     ax1.scatter(tv_vals, u_fem, color="#d62728", s=38, zorder=5, label="FEM (Program 8.2) U_av_s")
@@ -265,9 +264,8 @@ def plot_terzaghi_comparison(history_df: pd.DataFrame, total_h: float, drainage_
     ax1.grid(True, which="both", linestyle="--", alpha=0.35)
     ax1.legend(loc="upper left", fontsize=8.5)
 
-    # Right: U vs Time (days)
     t_days = history_df["time_days"].to_numpy(dtype=float)
-    ax2.plot(t_days, u_terz * 100.0, color="#111111", linestyle="--", linewidth=1.8, label="Terzaghi Approx (%)")
+    ax2.plot(t_days, u_terz * 100.0, color="#111111", linestyle="--", linewidth=1.8, label="Terzaghi Exact U(Tv) (%)")
     ax2.plot(t_days, u_fem * 100.0, color="#1f77b4", marker="o", markersize=4, linewidth=2.0, label="FEM U_av_s (%)")
     ax2.set_ylim(0, 105)
     ax2.set_xlabel("Time (days)")
@@ -301,6 +299,7 @@ def run_p82_consolidation(params: dict) -> dict:
     npri = max(1, int(params["npri"]))
     nres = int(params["nres"])
     ntime = int(params["ntime"])
+    mass_mode = params.get("mass_mode", "Consistent (P8.2)")
 
     k_vals = params["k_vals"]
     mv_vals = params["mv_vals"]
@@ -320,7 +319,10 @@ def run_p82_consolidation(params: dict) -> dict:
         k_el = float(k_vals[et]) / max(1e-12, gamw * L)
         m_el = float(mv_vals[et])
         km = rod_km(L) * k_el
-        rm = rod_mm(L) * m_el
+        if mass_mode == "Lumped":
+            rm = 0.5 * L * m_el * np.eye(2, dtype=float)
+        else:
+            rm = rod_mm(L) * m_el
         nodes = [iel, iel + 1]
         for r_i, gr in enumerate(nodes):
             for c_i, gc in enumerate(nodes):
@@ -424,9 +426,9 @@ st.title("Program 8.2 — 1D Consolidation + Terzaghi Analytical Comparison")
 
 default_layers = pd.DataFrame([
     {"layer": "Layer 1 (Top Clay)", "thickness_m": 3.05, "nels": 10, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
-    {"layer": "Layer 2 (Silty Clay)", "thickness_m": 6.10, "nels": 10, "k_m_s": 8.25e-11, "mv_1_kpa": 4.08e-5},
-    {"layer": "Layer 3 (Stiff Clay)", "thickness_m": 9.14, "nels": 10, "k_m_s": 1.17e-11, "mv_1_kpa": 2.04e-5},
-    {"layer": "Layer 4 (Lower Clay)", "thickness_m": 6.10, "nels": 10, "k_m_s": 2.94e-11, "mv_1_kpa": 4.08e-5},
+    {"layer": "Layer 2 (Silty Clay)", "thickness_m": 6.10, "nels": 10, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
+    {"layer": "Layer 3 (Stiff Clay)", "thickness_m": 9.14, "nels": 10, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
+    {"layer": "Layer 4 (Lower Clay)", "thickness_m": 6.10, "nels": 10, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
 ])
 
 st.subheader("1. Soil Layers & Properties")
@@ -466,6 +468,13 @@ with st.form("p82_terzaghi_form"):
     npri = c4.number_input("Print every N steps", min_value=1, value=400, step=1)
     ntime = c5.number_input("Profile step (ntime)", min_value=1, value=740, step=1)
     nres_input = c6.number_input("Monitor node (1-based)", min_value=1, value=21, step=1)
+
+    m1, m2 = st.columns(2)
+    mass_mode = m1.selectbox("Mass matrix formulation", ["Consistent (P8.2)", "Lumped"])
+    cv_mode = m2.selectbox(
+        "Equivalent cv for Terzaghi comparison",
+        ["Thickness-weighted", "Harmonic cv", "Equivalent k_harm / mv_avg"],
+    )
 
     custom_nodes_txt = st.text_input("Custom fixed excess-u nodes (1-based)", value="1 41")
     custom_vals_txt = st.text_input("Custom fixed excess-u values (kPa)", value="0.0 0.0")
@@ -510,6 +519,7 @@ if submitted:
             "npri": int(npri),
             "nres": int(nres_input),
             "ntime": min(int(ntime), int(nstep)),
+            "mass_mode": mass_mode,
             "k_vals": mesh["k_vals"],
             "mv_vals": mesh["mv_vals"],
             "ell": mesh["ell"],
@@ -542,7 +552,7 @@ if submitted:
 
         st.subheader("Terzaghi Analytical Comparison")
         total_h = float(np.sum(mesh["ell"]))
-        cv_eq = compute_equivalent_cv(layers_df, float(gamw))
+        cv_eq = compute_equivalent_cv(layers_df, float(gamw), mode=cv_mode)
         fig_terz, comp_df, rmse, max_err = plot_terzaghi_comparison(
             history_df=history_df,
             total_h=total_h,
@@ -551,9 +561,8 @@ if submitted:
         )
         st.pyplot(fig_terz)
         st.caption(
-            f"Note: Single-layer uniform soil မှာ Terzaghi solution က exact ဖြစ်ပြီး multi-layer profile မှာတော့ "
-            f"thickness-weighted cv_eq = {cv_eq:.3e} m²/s နဲ့ approximate ယှဉ်ထားပါတယ်။ "
-            f"RMSE = {rmse:.4f}, Max |ΔU| = {max_err:.4f}"
+            f"cv_mode={cv_mode} (cv_eq={cv_eq:.3e} m²/s) | mass_mode={mass_mode} | "
+            f"RMSE={rmse:.4f}, Max |ΔU|={max_err:.4f}"
         )
 
         last_row = res["history"][-1] if res["history"] else {}
