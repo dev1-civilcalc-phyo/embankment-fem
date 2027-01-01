@@ -46,7 +46,7 @@ def run_p82_consolidation(params: dict) -> dict:
     mv_vals = params["mv_vals"]
     etypes = params["etypes"]
     ell = params["ell"]
-    init_press = params["init_press"]
+    init_press = params["init_press"].copy()
     fixed_nodes = params["fixed_nodes"]
     fixed_values = params["fixed_values"]
 
@@ -55,10 +55,11 @@ def run_p82_consolidation(params: dict) -> dict:
 
     for iel in range(nels):
         et = int(etypes[iel]) - 1
-        k_el = float(k_vals[et]) / max(1e-12, gamw * float(ell[iel]))
+        L = float(ell[iel])
+        k_el = float(k_vals[et]) / max(1e-12, gamw * L)
         m_el = float(mv_vals[et])
-        km = rod_km(float(ell[iel])) * k_el
-        rm = rod_mm(float(ell[iel])) * m_el
+        km = rod_km(L) * k_el
+        rm = rod_mm(L) * m_el
         nodes = [iel, iel + 1]
         for r_i, gr in enumerate(nodes):
             for c_i, gc in enumerate(nodes):
@@ -68,70 +69,73 @@ def run_p82_consolidation(params: dict) -> dict:
     kc_csr = kc.tocsr()
     mm_csr = mm.tocsr()
 
-    kv = kc_csr * (theta * dtim)
-    bp = mm_csr + kv
-    kv_rhs = bp - (kc_csr * dtim)
+    A = (mm_csr + theta * dtim * kc_csr).tocsr()
+    B = (mm_csr - (1.0 - theta) * dtim * kc_csr).tocsr()
 
-    loads = np.zeros(neq, dtype=float)
-    loads[:] = init_press
-
-    a0 = 0.0
-    sc = 0.0
-    for iel in range(nels):
-        et = int(etypes[iel]) - 1
-        L = float(ell[iel])
-        mv = float(mv_vals[et])
-        p_avg = 0.5 * (loads[iel] + loads[iel + 1])
-        a0 += L * p_avg
-        sc += L * mv * p_avg
-
-    penalty = 1.0e20
-    bp_lil = bp.tolil()
-    storbp = {}
+    fixed_map = {}
     for nd, val in zip(fixed_nodes, fixed_values):
         idx = int(nd) - 1
         if 0 <= idx < neq:
-            bp_lil[idx, idx] += penalty
-            storbp[idx] = float(bp_lil[idx, idx])
-    bp_csr = bp_lil.tocsr()
+            fixed_map[idx] = float(val)
 
-    rows = []
-    press_final = loads.copy()
+    free_idx = np.array([i for i in range(neq) if i not in fixed_map], dtype=int)
+    fixed_idx = np.array(sorted(fixed_map.keys()), dtype=int)
 
-    for j in range(1, nstep + 1):
-        time = j * dtim
-        newlo = kv_rhs @ loads
-        for nd, val in zip(fixed_nodes, fixed_values):
-            idx = int(nd) - 1
-            if 0 <= idx < neq:
-                newlo[idx] = storbp[idx] * float(val)
+    A_ff = A[free_idx, :][:, free_idx].tocsr()
+    A_fb = A[free_idx, :][:, fixed_idx].tocsr() if fixed_idx.size > 0 else None
 
-        loads = spsolve(bp_csr, newlo)
+    loads = init_press.copy()
+    for idx, val in fixed_map.items():
+        loads[idx] = val
 
-        at = 0.0
-        sl = 0.0
+    def calc_u_and_set(p_vec: np.ndarray):
+        area = 0.0
+        vol_comp = 0.0
         for iel in range(nels):
             et = int(etypes[iel]) - 1
             L = float(ell[iel])
             mv = float(mv_vals[et])
-            p_avg = 0.5 * (loads[iel] + loads[iel + 1])
-            at += L * p_avg
-            sl += L * mv * p_avg
+            p_avg = 0.5 * (p_vec[iel] + p_vec[iel + 1])
+            area += L * p_avg
+            vol_comp += L * mv * p_avg
+        return area, vol_comp
 
+    a0, sc = calc_u_and_set(loads)
+
+    rows = []
+    press_final = loads.copy()
+    time_final = 0.0
+
+    for j in range(1, nstep + 1):
+        time = j * dtim
+        rhs_full = B @ loads
+        rhs_f = rhs_full[free_idx]
+        if fixed_idx.size > 0:
+            p_b = np.array([fixed_map[i] for i in fixed_idx], dtype=float)
+            rhs_f = rhs_f - (A_fb @ p_b)
+
+        p_f = spsolve(A_ff, rhs_f)
+        loads = np.zeros(neq, dtype=float)
+        loads[free_idx] = p_f
+        for idx, val in fixed_map.items():
+            loads[idx] = val
+
+        at, sl = calc_u_and_set(loads)
         uav = (a0 - at) / a0 if abs(a0) > 1e-12 else 0.0
         uavs = (sc - sl) / sc if abs(sc) > 1e-12 else 0.0
 
         if j == ntime:
             press_final = loads.copy()
+            time_final = time
 
         if j % npri == 0 or j == nstep:
             nres_idx = min(max(0, nres - 1), neq - 1)
             rows.append({
                 "step": j,
-                "time": round(time, 4),
+                "time": float(f"{time:.4e}"),
                 "U_av": round(float(uav), 4),
                 "U_av_s": round(float(uavs), 4),
-                "settlement_sc_minus_sl": round(float(sc - sl), 4),
+                "settlement": round(float(sc - sl), 6),
                 f"press_node_{nres_idx + 1}": round(float(loads[nres_idx]), 4),
             })
 
@@ -140,39 +144,66 @@ def run_p82_consolidation(params: dict) -> dict:
         "history": rows,
         "depths": depths,
         "press_final": press_final,
+        "time_final": time_final,
         "a0": a0,
         "sc": sc,
-        "final_loads": loads,
     }
 
 
 st.title("Program 8.2 — 1D Consolidation (Theta Method)")
 
+preset = st.radio(
+    "Preset",
+    ["Quick Demo (10 elements)", "Figure 8.4 Example (40 elements, 4 layers)"],
+    horizontal=True,
+)
+
+if preset.startswith("Figure 8.4"):
+    d_nels, d_types, d_dtim, d_nstep, d_theta, d_gamw = 40, 4, 86400.0, 7200, 0.5, 9.81
+    d_npri, d_nres, d_ntime = 400, 21, 740
+    d_k = "2.78e-11 8.25e-11 1.17e-11 2.94e-11"
+    d_mv = "6.41e-5 4.08e-5 2.04e-5 4.08e-5"
+    d_ell = " ".join(["0.305"] * 10 + ["0.61"] * 10 + ["0.914"] * 10 + ["0.61"] * 10)
+    d_etype = " ".join(["1"] * 10 + ["2"] * 10 + ["3"] * 10 + ["4"] * 10)
+    d_init_p = " ".join(["100.0"] * 41)
+    d_fixed_nodes = "1 41"
+    d_fixed_vals = "0.0 0.0"
+else:
+    d_nels, d_types, d_dtim, d_nstep, d_theta, d_gamw = 10, 1, 1e4, 20, 1.0, 9.81
+    d_npri, d_nres, d_ntime = 2, 6, 20
+    d_k = "1e-11"
+    d_mv = "1e-5"
+    d_ell = " ".join(["1.0"] * 10)
+    d_etype = " ".join(["1"] * 10)
+    d_init_p = " ".join(["100.0"] * 11)
+    d_fixed_nodes = "1"
+    d_fixed_vals = "0.0"
+
 with st.form("p82_form"):
     st.subheader("1. Mesh & Time Controls")
     c1, c2, c3, c4, c5, c6 = st.columns(6)
-    nels = c1.number_input("nels", min_value=1, value=10, step=1)
-    np_types = c2.number_input("np_types", min_value=1, value=1, step=1)
-    dtim = c3.number_input("dtim", min_value=1e-6, value=0.5, format="%.4f")
-    nstep = c4.number_input("nstep", min_value=1, value=20, step=1)
-    theta = c5.number_input("theta", min_value=0.0, max_value=1.0, value=0.5, format="%.2f")
-    gamw = c6.number_input("gamw", min_value=0.1, value=9.81, format="%.2f")
+    nels = c1.number_input("nels", min_value=1, value=d_nels, step=1)
+    np_types = c2.number_input("np_types", min_value=1, value=d_types, step=1)
+    dtim = c3.number_input("dtim", min_value=1e-6, value=float(d_dtim), format="%.2f")
+    nstep = c4.number_input("nstep", min_value=1, value=d_nstep, step=1)
+    theta = c5.number_input("theta", min_value=0.0, max_value=1.0, value=float(d_theta), format="%.2f")
+    gamw = c6.number_input("gamw", min_value=0.1, value=float(d_gamw), format="%.2f")
 
     c7, c8, c9 = st.columns(3)
-    npri = c7.number_input("npri (print interval)", min_value=1, value=2, step=1)
-    nres = c8.number_input("nres (node index, 1-based)", min_value=1, value=1, step=1)
-    ntime = c9.number_input("ntime (profile step)", min_value=1, value=20, step=1)
+    npri = c7.number_input("npri (print interval)", min_value=1, value=d_npri, step=1)
+    nres = c8.number_input("nres (node index, 1-based)", min_value=1, value=d_nres, step=1)
+    ntime = c9.number_input("ntime (profile step)", min_value=1, value=d_ntime, step=1)
 
     st.subheader("2. Material & Geometry")
-    k_txt = st.text_input("k (per material type)", value="1.0")
-    mv_txt = st.text_input("mv (per material type)", value="0.001")
-    ell_txt = st.text_input("ell (element lengths, nels values)", value=" ".join(["1.0"] * 10))
-    etypes_txt = st.text_input("etype (1-based, nels values)", value=" ".join(["1"] * 10))
+    k_txt = st.text_input("k (per material type)", value=d_k)
+    mv_txt = st.text_input("mv (per material type)", value=d_mv)
+    ell_txt = st.text_input("ell (element lengths, nels values)", value=d_ell)
+    etypes_txt = st.text_input("etype (1-based, nels values)", value=d_etype)
 
     st.subheader("3. Initial & Boundary Conditions")
-    init_p_txt = st.text_input("Initial pore pressure (nels + 1 values)", value=" ".join(["100.0"] * 11))
-    fixed_nodes_txt = st.text_input("Fixed node IDs (1-based, drained top)", value="1")
-    fixed_vals_txt = st.text_input("Fixed boundary values", value="0.0")
+    init_p_txt = st.text_input("Initial pore pressure (nels + 1 values)", value=d_init_p)
+    fixed_nodes_txt = st.text_input("Fixed node IDs (1-based)", value=d_fixed_nodes)
+    fixed_vals_txt = st.text_input("Fixed boundary values", value=d_fixed_vals)
 
     submitted = st.form_submit_button("Run Consolidation", type="primary")
 
@@ -205,9 +236,9 @@ if submitted:
 
         last_row = res["history"][-1] if res["history"] else {}
         summary_lines = [
-            f"Elements: {n_els} | Equations (neq): {n_els + 1} | theta={float(theta):.2f} | dt={float(dtim):.4f}",
-            f"Initial area (a0): {res['a0']:.4f} | Initial settlement ref (sc): {res['sc']:.4f}",
-            f"Final step: {last_row.get('step', 0)} | Final time: {last_row.get('time', 0.0)} | U_av={last_row.get('U_av', 0.0)} | U_av_s={last_row.get('U_av_s', 0.0)}",
+            f"Elements: {n_els} | Equations (neq): {n_els + 1} | theta={float(theta):.2f} | dt={float(dtim):.4e}",
+            f"Initial area (a0): {res['a0']:.4f} | Initial settlement ref (sc): {res['sc']:.6f}",
+            f"Final step: {last_row.get('step', 0)} | Final time: {last_row.get('time', 0.0):.4e} | U_av={last_row.get('U_av', 0.0)} | U_av_s={last_row.get('U_av_s', 0.0)}",
         ]
         st.text("\n".join(summary_lines))
 
@@ -216,7 +247,7 @@ if submitted:
         ax.invert_yaxis()
         ax.set_xlabel("Pore Pressure")
         ax.set_ylabel("Depth (m)")
-        ax.set_title(f"Depth vs Pore Pressure (step={int(ntime)})")
+        ax.set_title(f"Depth vs Pore Pressure (step={int(ntime)}, time={res['time_final']:.4e})")
         ax.grid(True, linestyle="--", alpha=0.4)
         st.pyplot(fig)
 
