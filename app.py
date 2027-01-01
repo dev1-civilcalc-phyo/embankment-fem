@@ -7,7 +7,7 @@ import streamlit as st
 from scipy.sparse import lil_matrix
 from scipy.sparse.linalg import spsolve
 
-st.set_page_config(page_title="Program 8.2 - 1D Consolidation with GWT & Settlement", layout="wide")
+st.set_page_config(page_title="Program 8.2 - 1D Consolidation + Terzaghi", layout="wide")
 
 
 def parse_float_list(text: str, expected_len: int, label: str) -> np.ndarray:
@@ -30,6 +30,21 @@ def rod_km(length: float) -> np.ndarray:
 
 def rod_mm(length: float) -> np.ndarray:
     return (length / 6.0) * np.array([[2.0, 1.0], [1.0, 2.0]], dtype=float)
+
+
+def terzaghi_u_tv(tv: np.ndarray, n_terms: int = 100) -> np.ndarray:
+    """Terzaghi 1D consolidation average degree U(Tv) for uniform initial excess pore pressure."""
+    tv_arr = np.asarray(tv, dtype=float)
+    u = np.ones_like(tv_arr, dtype=float)
+    m = np.arange(n_terms, dtype=float)
+    coeff = 8.0 / (((2.0 * m + 1.0) ** 2) * (np.pi ** 2))
+    exp_arg = -(((2.0 * m + 1.0) ** 2) * (np.pi ** 2) / 4.0)
+    for i, t_val in enumerate(tv_arr):
+        if t_val <= 0.0:
+            u[i] = 0.0
+        else:
+            u[i] = 1.0 - float(np.sum(coeff * np.exp(exp_arg * t_val)))
+    return np.clip(u, 0.0, 1.0)
 
 
 def build_mesh_from_layers(layers_df: pd.DataFrame):
@@ -82,7 +97,22 @@ def compute_hydrostatic_u(depths: np.ndarray, gwt_depth: float, gamw: float) -> 
     return np.maximum(0.0, (depths - float(gwt_depth)) * float(gamw))
 
 
-def plot_soil_profile_cross_section(
+def compute_equivalent_cv(layers_df: pd.DataFrame, gamw: float) -> float:
+    """Thickness-weighted average cv for reference comparison on multi-layer profiles."""
+    total_h = float(layers_df["thickness_m"].sum())
+    if total_h <= 0.0:
+        return 1e-8
+    weighted_sum = 0.0
+    for _, row in layers_df.iterrows():
+        h = float(row["thickness_m"])
+        k = float(row["k_m_s"])
+        mv = float(row["mv_1_kpa"])
+        cv = k / max(1e-18, gamw * mv)
+        weighted_sum += h * cv
+    return weighted_sum / total_h
+
+
+def plot_dashboard(
     layers_df: pd.DataFrame,
     gwt_depth: float,
     surcharge_q: float,
@@ -100,7 +130,7 @@ def plot_soil_profile_cross_section(
     palette = ["#d9b382", "#c8d5b9", "#b8c4d0", "#d6c3b3", "#c5b4e3", "#b7d7d8"]
 
     fig, (ax_sec, ax_u, ax_s) = plt.subplots(
-        1, 3, figsize=(15.2, 5.2), gridspec_kw={"width_ratios": [1.15, 1.0, 1.15]}
+        1, 3, figsize=(15.5, 5.2), gridspec_kw={"width_ratios": [1.15, 1.0, 1.15]}
     )
 
     # 1. Soil Profile Cross Section
@@ -204,9 +234,61 @@ def plot_soil_profile_cross_section(
         ax_s.legend(lines_1 + lines_2, labels_1 + labels_2, loc="lower right", fontsize=7.5)
 
     ax_s.set_title("Settlement & Degree of Consolidation")
-
     plt.tight_layout()
     return fig
+
+
+def plot_terzaghi_comparison(history_df: pd.DataFrame, total_h: float, drainage_mode: str, cv_eq: float):
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 4.3))
+
+    if drainage_mode == "Top & Bottom Drained":
+        hd = 0.5 * total_h
+    elif drainage_mode in ("Top Drained / Bottom Impermeable", "Top Impermeable / Bottom Drained"):
+        hd = total_h
+    else:
+        hd = 0.5 * total_h
+
+    t_sec = history_df["time_s"].to_numpy(dtype=float)
+    tv_vals = cv_eq * t_sec / max(1e-12, hd ** 2)
+    u_fem = history_df["U_av_s"].to_numpy(dtype=float)
+    u_terz = terzaghi_u_tv(tv_vals)
+
+    # Left: U vs Tv (exact reference curve + FEM points)
+    tv_grid = np.logspace(-3, 0.4, 200)
+    ax1.plot(tv_grid, terzaghi_u_tv(tv_grid), color="#111111", linewidth=2.0, label="Terzaghi Analytical U(Tv)")
+    ax1.scatter(tv_vals, u_fem, color="#d62728", s=38, zorder=5, label="FEM (Program 8.2) U_av_s")
+    ax1.set_xscale("log")
+    ax1.set_ylim(0, 1.05)
+    ax1.set_xlabel("Time Factor Tv (log scale)")
+    ax1.set_ylabel("Average Degree of Consolidation U")
+    ax1.set_title(f"FEM vs Terzaghi Analytical (Hd={hd:.2f} m, cv_eq={cv_eq:.2e} m²/s)")
+    ax1.grid(True, which="both", linestyle="--", alpha=0.35)
+    ax1.legend(loc="upper left", fontsize=8.5)
+
+    # Right: U vs Time (days)
+    t_days = history_df["time_days"].to_numpy(dtype=float)
+    ax2.plot(t_days, u_terz * 100.0, color="#111111", linestyle="--", linewidth=1.8, label="Terzaghi Approx (%)")
+    ax2.plot(t_days, u_fem * 100.0, color="#1f77b4", marker="o", markersize=4, linewidth=2.0, label="FEM U_av_s (%)")
+    ax2.set_ylim(0, 105)
+    ax2.set_xlabel("Time (days)")
+    ax2.set_ylabel("Consolidation U (%)")
+    ax2.set_title("Consolidation vs Time Comparison")
+    ax2.grid(True, linestyle="--", alpha=0.35)
+    ax2.legend(loc="lower right", fontsize=8.5)
+
+    plt.tight_layout()
+
+    comp_df = pd.DataFrame({
+        "step": history_df["step"],
+        "time_days": t_days,
+        "Tv": np.round(tv_vals, 4),
+        "U_FEM": np.round(u_fem, 4),
+        "U_Terzaghi": np.round(u_terz, 4),
+        "abs_diff": np.round(np.abs(u_fem - u_terz), 4),
+    })
+    rmse = float(np.sqrt(np.mean((u_fem - u_terz) ** 2)))
+    max_err = float(np.max(np.abs(u_fem - u_terz)))
+    return fig, comp_df, rmse, max_err
 
 
 def run_p82_consolidation(params: dict) -> dict:
@@ -338,7 +420,7 @@ def run_p82_consolidation(params: dict) -> dict:
     }
 
 
-st.title("Program 8.2 — Multi-Layer 1D Consolidation (GWT + Surcharge + Settlement)")
+st.title("Program 8.2 — 1D Consolidation + Terzaghi Analytical Comparison")
 
 default_layers = pd.DataFrame([
     {"layer": "Layer 1 (Top Clay)", "thickness_m": 3.05, "nels": 10, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
@@ -361,7 +443,7 @@ layers_df = st.data_editor(
     },
 )
 
-with st.form("p82_gwt_set_form"):
+with st.form("p82_terzaghi_form"):
     st.subheader("2. Ground Water Table, Surcharge Loading & Drainage")
     g1, g2, g3, g4 = st.columns(4)
     gwt_depth = g1.number_input("Ground Water Table depth (m)", min_value=0.0, value=0.0, format="%.2f")
@@ -388,7 +470,7 @@ with st.form("p82_gwt_set_form"):
     custom_nodes_txt = st.text_input("Custom fixed excess-u nodes (1-based)", value="1 41")
     custom_vals_txt = st.text_input("Custom fixed excess-u values (kPa)", value="0.0 0.0")
 
-    submitted = st.form_submit_button("Run Consolidation", type="primary")
+    submitted = st.form_submit_button("Run Consolidation & Compare with Terzaghi", type="primary")
 
 if submitted:
     try:
@@ -442,7 +524,7 @@ if submitted:
         history_df = pd.DataFrame(res["history"])
 
         st.subheader("Soil Profile, Pore Pressure & Settlement Dashboard")
-        fig = plot_soil_profile_cross_section(
+        fig_dash = plot_dashboard(
             layers_df=layers_df,
             gwt_depth=float(gwt_depth),
             surcharge_q=float(surcharge_q),
@@ -456,27 +538,43 @@ if submitted:
             settlement_final_m=res["settlement_final_m"],
             sc_m=res["sc"],
         )
-        st.pyplot(fig)
+        st.pyplot(fig_dash)
+
+        st.subheader("Terzaghi Analytical Comparison")
+        total_h = float(np.sum(mesh["ell"]))
+        cv_eq = compute_equivalent_cv(layers_df, float(gamw))
+        fig_terz, comp_df, rmse, max_err = plot_terzaghi_comparison(
+            history_df=history_df,
+            total_h=total_h,
+            drainage_mode=drainage_mode,
+            cv_eq=cv_eq,
+        )
+        st.pyplot(fig_terz)
+        st.caption(
+            f"Note: Single-layer uniform soil မှာ Terzaghi solution က exact ဖြစ်ပြီး multi-layer profile မှာတော့ "
+            f"thickness-weighted cv_eq = {cv_eq:.3e} m²/s နဲ့ approximate ယှဉ်ထားပါတယ်။ "
+            f"RMSE = {rmse:.4f}, Max |ΔU| = {max_err:.4f}"
+        )
 
         last_row = res["history"][-1] if res["history"] else {}
-        total_h = float(np.sum(mesh["ell"]))
         total_days = float(nstep) * float(dtim) / 86400.0
         boundary_str = ", ".join(map(str, mesh["boundary_nodes"]))
         summary_lines = [
             f"Total depth: {total_h:.3f} m | GWT: {float(gwt_depth):.2f} m | Surcharge q: {float(surcharge_q):.2f} kPa | Boundary nodes: [{boundary_str}]",
             f"Total time: {total_days:.1f} days ({float(nstep) * float(dtim):.4e} s) | dt={float(dtim):.1f} s | theta={float(theta):.2f}",
-            f"Initial area (a0): {res['a0']:.4f} | Ultimate settlement (sc): {res['sc']*1000.0:.2f} mm ({res['sc']:.6f} m)",
-            f"Final step: {last_row.get('step', 0)} | U_av={last_row.get('U_av', 0.0)} | U_av_s={last_row.get('U_av_s', 0.0)} | settlement={last_row.get('settlement_mm', 0.0)} mm",
+            f"Ultimate settlement (sc): {res['sc']*1000.0:.2f} mm | Final U_av_s={last_row.get('U_av_s', 0.0)} | Final settlement={last_row.get('settlement_mm', 0.0)} mm",
+            f"Terzaghi comparison (cv_eq={cv_eq:.3e} m²/s): RMSE={rmse:.4f}, Max |ΔU|={max_err:.4f}",
         ]
         st.text("\n".join(summary_lines))
 
-        st.subheader("Time-Stepping Summary")
-        st.dataframe(history_df, use_container_width=True)
+        st.subheader("Time-Stepping & Terzaghi Comparison Table")
+        merged_df = history_df.merge(comp_df[["step", "Tv", "U_Terzaghi", "abs_diff"]], on="step", how="left")
+        st.dataframe(merged_df, use_container_width=True)
 
         buf = io.StringIO()
         buf.write("\n".join(summary_lines) + "\n")
-        buf.write(history_df.to_csv(index=False))
-        st.download_button("Download Results (.csv)", data=buf.getvalue(), file_name="p82_gwt_settlement_results.csv", mime="text/csv")
+        buf.write(merged_df.to_csv(index=False))
+        st.download_button("Download Results (.csv)", data=buf.getvalue(), file_name="p82_terzaghi_results.csv", mime="text/csv")
 
     except Exception as exc:
         st.error(str(exc))
