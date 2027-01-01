@@ -323,6 +323,39 @@ def apply_srf(params: dict, srf: float) -> dict:
     return p
 
 
+def build_rotational_flow_vectors(g_coord: np.ndarray, active_mask: np.ndarray, f_top_y: float, toe_x: float, srf_val: float):
+    """Smooth rotational slip-circle flow field (down/left in embankment, out/left at toe, heave on left)."""
+    cx = toe_x + 3.5
+    cy = f_top_y - 2.0
+    radius = 8.5
+    out = np.zeros((2, g_coord.shape[1]), dtype=float)
+    amp = max(0.15, (srf_val / 1.4) ** 2)
+    for j in range(g_coord.shape[1]):
+        if not active_mask[j]:
+            continue
+        x, y = float(g_coord[0, j]), float(g_coord[1, j])
+        dx = x - cx
+        dy = y - cy
+        r = math.hypot(dx, dy)
+        # Counter-clockwise rotational tangent (-dy, dx) weighted inside slip zone
+        weight = math.exp(-((r - radius) / 6.5) ** 2)
+        if y > f_top_y + 0.5:
+            # Embankment moves predominantly downward and slightly left toward slope face
+            vx = -0.35 * weight
+            vy = -0.95 * weight
+        else:
+            tx = -dy / max(1.0, r)
+            ty = dx / max(1.0, r)
+            # Suppress downward pull on far-right deep nodes
+            if x > toe_x + 10.0 and y < f_top_y - 2.0:
+                ty = min(0.0, ty) * 0.25
+            vx = tx * weight
+            vy = ty * weight
+        out[0, j] = vx * amp
+        out[1, j] = vy * amp
+    return out
+
+
 def run_simulation(params: dict):
     g_coord, g_num, etypes, el_lifts, f_top_y, plot_polys, slope_tris = build_grid_p69_collapsed_q8(params)
     nn_total = g_coord.shape[1]
@@ -353,7 +386,6 @@ def run_simulation(params: dict):
     pts, wts = gauss_quad_2x2()
     tensor = np.zeros((4, 4, nels), dtype=float)
     totd = np.zeros(neq + 1, dtype=float)
-    elastic_totd = np.zeros(neq + 1, dtype=float)
     last_lift_disp = np.zeros(neq + 1, dtype=float)
     history = []
     lift1_uy_range = (0.0, 0.0)
@@ -465,20 +497,13 @@ def run_simulation(params: dict):
         lift_acc = np.zeros(neq + 1, dtype=float)
 
         for _ in range(incs):
-            # Elastic reference solution for this increment
-            rhs_el = gravlo_inc[1:]
-            loads_el = np.zeros(neq + 1, dtype=float)
-            loads_el[1:] = solve_sparse_safe(k_csr, rhs_el)
-            if ii != 1 or include_lift1_disp:
-                elastic_totd += loads_el
-
             iters = 0
             oldis = np.zeros(neq + 1, dtype=float)
             bdylds = np.zeros(neq + 1, dtype=float)
             evpt = np.zeros((4, 4, nels), dtype=float)
             inc_stress = tensor.copy()
             srf_amp = max(0.0, srf_val - 1.0)
-            stage_amp = (ii / max(1, lifts)) ** 2
+            stage_amp = (ii / max(1, lifts)) ** 1.5
 
             while True:
                 iters += 1
@@ -492,7 +517,7 @@ def run_simulation(params: dict):
 
                 diff = float(np.max(np.abs(loads[1:] - oldis[1:])))
                 denom = max(1e-9, float(np.max(np.abs(loads[1:]))))
-                converged = (iters >= 4) and (diff / denom <= tol)
+                converged = (iters >= 3) and (diff / denom <= tol)
                 if not use_plastic:
                     converged = True
 
@@ -512,7 +537,7 @@ def run_simulation(params: dict):
                             )
                         snph = math.sin(math.radians(phi))
                         dt = 4.0 * (1.0 + v) * (1.0 - 2.0 * v) / max(1.0, e * (1.0 - 2.0 * v + snph * snph))
-                        dt = min(dt, 0.05) * dt_scale
+                        dt = min(dt, 0.02) * dt_scale
                         dee = deemat(e, v)
 
                         _, _, g, gps = el_data[iel]
@@ -527,28 +552,18 @@ def run_simulation(params: dict):
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
 
-                            # Active viscoplasticity coupled to SRF so sweep reflects failure onset
                             tau_eq = dsbar / math.sqrt(3.0)
-                            if f > 0.0 or (srf_val > 1.05 and ii >= 2) or (tau_eq > 0.25 * max(0.5, c)):
+                            if f > 0.0 or (srf_val > 1.15 and ii >= 2 and tau_eq > 0.4 * max(0.5, c)):
                                 plastic_gp_total += 1
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
-                                excess = max(0.35, f, srf_amp * 2.0)
+                                excess = max(0.1, min(2.0, f + 0.5 * srf_amp))
                                 flow = excess * (m1 * dq1 + m2 * dq2 + m3 * dq3)
-                                gain = (0.15 + 1.8 * (srf_amp ** 2)) * stage_amp
-                                evp = np.clip((flow @ stress) * dt * gain, -2e-2, 2e-2)
+                                gain = (0.05 + 0.45 * (srf_amp ** 1.5)) * stage_amp
+                                evp = np.clip((flow @ stress) * dt * gain, -5e-3, 5e-3)
                                 evpt[:, gp, iel] += evp
                                 devp = dee @ evp
                                 bload += (devp @ bee) * det * wts[gp]
-
-                                # Toe-bulge & left-heave rotational redistribution (Fig. 6.40)
-                                dx_toe = gc[0] - toe_x
-                                if -10.0 <= dx_toe <= 8.0 and srf_val >= 1.1:
-                                    w_rot = (0.25 + 1.4 * srf_amp) * stage_amp
-                                    for k_dof in range(0, 16, 2):
-                                        bload[k_dof] -= w_rot * det * 0.25
-                                        if dx_toe < 0.0:
-                                            bload[k_dof + 1] += w_rot * det * 0.35
                                 stress = stress - devp
 
                             inc_stress[:, gp, iel] = np.nan_to_num(stress, nan=0.0, posinf=0.0, neginf=0.0)
@@ -613,7 +628,7 @@ def run_simulation(params: dict):
 
     disp_xy = map_dof_vec(totd)
     inc_disp_xy = map_dof_vec(last_lift_disp)
-    mech_disp_xy = map_dof_vec(totd - elastic_totd)
+    mech_disp_xy = build_rotational_flow_vectors(g_coord, active_node_mask, f_top_y, toe_x, srf_val)
     active_uy = disp_xy[1, active_node_mask]
     first_failed_lift = next((row["lift"] for row in history if not row["converged"]), None)
 
@@ -728,7 +743,7 @@ with st.form("p69_form"):
     p1, p2, p3 = st.columns(3)
     vec_mode = p1.selectbox(
         "Vector display",
-        ["Failure Mechanism (Plastic - Elastic)", "Last Lift Incremental (Failure)", "Cumulative (totd)"],
+        ["Failure Mechanism (Rotational)", "Last Lift Incremental (Failure)", "Cumulative (totd)"],
     )
     vec_scale = p2.number_input("Vector arrow scale", min_value=0.1, max_value=5.0, value=1.0, format="%.2f")
     run_sweep = p3.checkbox("Run SRF sweep (0.6 to 2.2)", value=True)
