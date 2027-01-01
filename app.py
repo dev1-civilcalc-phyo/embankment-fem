@@ -426,9 +426,9 @@ st.title("Program 8.2 — 1D Consolidation + Terzaghi Analytical Comparison")
 
 default_layers = pd.DataFrame([
     {"layer": "Layer 1 (Top Clay)", "thickness_m": 3.05, "nels": 10, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
-    {"layer": "Layer 2 (Silty Clay)", "thickness_m": 6.10, "nels": 10, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
-    {"layer": "Layer 3 (Stiff Clay)", "thickness_m": 9.14, "nels": 10, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
-    {"layer": "Layer 4 (Lower Clay)", "thickness_m": 6.10, "nels": 10, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
+    {"layer": "Layer 2 (Silty Clay)", "thickness_m": 6.10, "nels": 20, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
+    {"layer": "Layer 3 (Stiff Clay)", "thickness_m": 9.14, "nels": 30, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
+    {"layer": "Layer 4 (Lower Clay)", "thickness_m": 6.10, "nels": 20, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
 ])
 
 st.subheader("1. Soil Layers & Properties")
