@@ -2,11 +2,12 @@ import io
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
 import streamlit as st
 from scipy.sparse import lil_matrix
 from scipy.sparse.linalg import spsolve
 
-st.set_page_config(page_title="Program 8.2 - Multi-Layer 1D Consolidation", layout="wide")
+st.set_page_config(page_title="Program 8.2 - 1D Consolidation with GWT & Load", layout="wide")
 
 
 def parse_float_list(text: str, expected_len: int, label: str) -> np.ndarray:
@@ -39,9 +40,11 @@ def build_mesh_from_layers(layers_df: pd.DataFrame):
     etypes_list = []
     k_vals = []
     mv_vals = []
+    layer_names = []
     boundary_nodes = [1]
 
     for idx, row in layers_df.reset_index(drop=True).iterrows():
+        name = str(row.get("layer", f"Layer {idx + 1}")).strip() or f"Layer {idx + 1}"
         thickness = float(row["thickness_m"])
         n_el = int(row["nels"])
         k_val = float(row["k_m_s"])
@@ -55,6 +58,7 @@ def build_mesh_from_layers(layers_df: pd.DataFrame):
             raise ValueError(f"Layer {idx + 1}: k and mv must be > 0.")
 
         etype_id = idx + 1
+        layer_names.append(name)
         k_vals.append(k_val)
         mv_vals.append(mv_val)
 
@@ -69,8 +73,94 @@ def build_mesh_from_layers(layers_df: pd.DataFrame):
         "etypes": np.array(etypes_list, dtype=int),
         "k_vals": np.array(k_vals, dtype=float),
         "mv_vals": np.array(mv_vals, dtype=float),
+        "layer_names": layer_names,
         "boundary_nodes": boundary_nodes,
     }
+
+
+def compute_hydrostatic_u(depths: np.ndarray, gwt_depth: float, gamw: float) -> np.ndarray:
+    return np.maximum(0.0, (depths - float(gwt_depth)) * float(gamw))
+
+
+def plot_soil_profile_cross_section(
+    layers_df: pd.DataFrame,
+    gwt_depth: float,
+    surcharge_q: float,
+    drainage_mode: str,
+    depths: np.ndarray,
+    u_hydro: np.ndarray,
+    u_excess_init: np.ndarray,
+    u_excess_final: np.ndarray,
+):
+    total_h = float(depths[-1])
+    palette = ["#d9b382", "#c8d5b9", "#b8c4d0", "#d6c3b3", "#c5b4e3", "#b7d7d8"]
+
+    fig, (ax_sec, ax_u) = plt.subplots(
+        1, 2, figsize=(11.0, 5.2), sharey=True, gridspec_kw={"width_ratios": [1.25, 1.0]}
+    )
+
+    # Left: Soil Profile Cross Section
+    z_top = 0.0
+    for idx, row in layers_df.reset_index(drop=True).iterrows():
+        h = float(row["thickness_m"])
+        color = palette[idx % len(palette)]
+        rect = Rectangle((0.0, z_top), 1.0, h, facecolor=color, edgecolor="#333333", linewidth=1.0)
+        ax_sec.add_patch(rect)
+        mid_z = z_top + 0.5 * h
+        label = (
+            f"{row.get('layer', f'Layer {idx+1}')}\n"
+            f"H={h:.2f} m | k={float(row['k_m_s']):.2e} m/s\n"
+            f"mv={float(row['mv_1_kpa']):.2e} 1/kPa"
+        )
+        ax_sec.text(0.5, mid_z, label, ha="center", va="center", fontsize=8.2, color="#111111")
+        z_top += h
+
+    # Surcharge arrows above ground surface
+    for x_pos in np.linspace(0.1, 0.9, 9):
+        ax_sec.annotate(
+            "",
+            xy=(x_pos, 0.0),
+            xytext=(x_pos, -0.06 * total_h),
+            arrowprops=dict(arrowstyle="->", color="#b22222", lw=1.4),
+            annotation_clip=False,
+        )
+    ax_sec.text(0.5, -0.095 * total_h, f"Surcharge q = {surcharge_q:.1f} kPa", ha="center", va="bottom", color="#b22222", fontweight="bold", fontsize=9)
+
+    # Ground Water Table line
+    if 0.0 <= gwt_depth <= total_h:
+        ax_sec.axhline(gwt_depth, color="#0066cc", linestyle="--", linewidth=2.0, label=f"GWT = {gwt_depth:.2f} m")
+        ax_sec.plot(0.08, gwt_depth, marker="v", markersize=9, color="#0066cc")
+        ax_sec.text(0.98, gwt_depth - 0.02 * total_h, f"GWT ({gwt_depth:.2f} m)", ha="right", va="bottom", color="#004c99", fontsize=8.5, fontweight="bold")
+
+    # Drainage indicators
+    if "Top" in drainage_mode and "Drained" in drainage_mode.split("/")[0]:
+        ax_sec.text(0.02, 0.015 * total_h, "Top: Drained", ha="left", va="top", fontsize=8, color="#005500", fontweight="bold")
+    if "Bottom Drained" in drainage_mode:
+        ax_sec.axhline(total_h, color="#008000", linewidth=3.0)
+        ax_sec.text(0.02, total_h - 0.015 * total_h, "Bottom: Drained", ha="left", va="bottom", fontsize=8, color="#005500", fontweight="bold")
+    elif "Bottom Impermeable" in drainage_mode:
+        ax_sec.axhline(total_h, color="#222222", linewidth=4.0)
+        ax_sec.text(0.02, total_h - 0.015 * total_h, "Bottom: Impermeable", ha="left", va="bottom", fontsize=8, color="#222222", fontweight="bold")
+
+    ax_sec.set_xlim(0.0, 1.0)
+    ax_sec.set_xticks([])
+    ax_sec.set_ylim(total_h, -0.13 * total_h)
+    ax_sec.set_ylabel("Depth (m)")
+    ax_sec.set_title("Soil Profile Cross Section")
+    ax_sec.grid(True, axis="y", linestyle=":", alpha=0.4)
+
+    # Right: Pore Pressure Profiles
+    ax_u.plot(u_hydro, depths, linestyle="-.", color="#0066cc", linewidth=1.6, label="Hydrostatic u_hydro")
+    ax_u.plot(u_excess_init, depths, linestyle="--", color="#b22222", linewidth=1.4, label="Initial Excess Δu_0 (q)")
+    ax_u.plot(u_excess_final, depths, marker="o", markersize=3.5, color="#1f77b4", label="Final Excess Δu")
+    ax_u.plot(u_hydro + u_excess_final, depths, color="#2ca02c", linewidth=1.8, label="Final Total u (u_hydro + Δu)")
+    ax_u.set_xlabel("Pore Pressure (kPa)")
+    ax_u.set_title("Pore Pressure vs Depth")
+    ax_u.grid(True, linestyle="--", alpha=0.4)
+    ax_u.legend(loc="best", fontsize=8)
+
+    plt.tight_layout()
+    return fig
 
 
 def run_p82_consolidation(params: dict) -> dict:
@@ -88,7 +178,8 @@ def run_p82_consolidation(params: dict) -> dict:
     mv_vals = params["mv_vals"]
     etypes = params["etypes"]
     ell = params["ell"]
-    init_press = params["init_press"].copy()
+    init_excess = params["init_excess"].copy()
+    u_hydro = params["u_hydro"].copy()
     fixed_nodes = params["fixed_nodes"]
     fixed_values = params["fixed_values"]
 
@@ -138,38 +229,38 @@ def run_p82_consolidation(params: dict) -> dict:
             vol_comp += L * mv * p_avg
         return area, vol_comp
 
-    # Compute reference a0 and sc before applying fixed boundary conditions
-    a0, sc = calc_u_and_set(init_press)
+    # Compute reference a0 and sc from initial excess pore pressure (surcharge loading)
+    a0, sc = calc_u_and_set(init_excess)
 
-    loads = init_press.copy()
+    u_ex = init_excess.copy()
     for idx, val in fixed_map.items():
-        loads[idx] = val
+        u_ex[idx] = val
 
     rows = []
-    press_final = loads.copy()
+    u_ex_profile = u_ex.copy()
     time_final = 0.0
     nres_idx = min(max(0, nres - 1), neq - 1)
 
     for j in range(1, nstep + 1):
         time = j * dtim
-        rhs_full = B @ loads
+        rhs_full = B @ u_ex
         rhs_f = rhs_full[free_idx]
         if fixed_idx.size > 0:
             p_b = np.array([fixed_map[i] for i in fixed_idx], dtype=float)
             rhs_f = rhs_f - (A_fb @ p_b)
 
         p_f = spsolve(A_ff, rhs_f)
-        loads = np.zeros(neq, dtype=float)
-        loads[free_idx] = p_f
+        u_ex = np.zeros(neq, dtype=float)
+        u_ex[free_idx] = p_f
         for idx, val in fixed_map.items():
-            loads[idx] = val
+            u_ex[idx] = val
 
-        at, sl = calc_u_and_set(loads)
+        at, sl = calc_u_and_set(u_ex)
         uav = (a0 - at) / a0 if abs(a0) > 1e-12 else 0.0
         uavs = (sc - sl) / sc if abs(sc) > 1e-12 else 0.0
 
         if j == ntime:
-            press_final = loads.copy()
+            u_ex_profile = u_ex.copy()
             time_final = time
 
         if j % npri == 0 or j == nstep:
@@ -180,22 +271,25 @@ def run_p82_consolidation(params: dict) -> dict:
                 "U_av": round(float(uav), 4),
                 "U_av_s": round(float(uavs), 4),
                 "settlement_m": round(float(sc - sl), 6),
-                f"press_node_{nres_idx + 1}": round(float(loads[nres_idx]), 4),
+                f"excess_u_node_{nres_idx + 1}": round(float(u_ex[nres_idx]), 4),
+                f"total_u_node_{nres_idx + 1}": round(float(u_hydro[nres_idx] + u_ex[nres_idx]), 4),
             })
 
     depths = np.concatenate([[0.0], np.cumsum(ell)])
     return {
         "history": rows,
         "depths": depths,
-        "press_final": press_final,
+        "u_hydro": u_hydro,
+        "u_excess_init": init_excess,
+        "u_excess_final": u_ex,
+        "u_excess_profile": u_ex_profile,
         "time_final": time_final,
         "a0": a0,
         "sc": sc,
-        "nres_node": nres_idx + 1,
     }
 
 
-st.title("Program 8.2 — Multi-Layer 1D Consolidation")
+st.title("Program 8.2 — Multi-Layer 1D Consolidation (GWT + Surcharge)")
 
 default_layers = pd.DataFrame([
     {"layer": "Layer 1 (Top Clay)", "thickness_m": 3.05, "nels": 10, "k_m_s": 2.78e-11, "mv_1_kpa": 6.41e-5},
@@ -218,20 +312,13 @@ layers_df = st.data_editor(
     },
 )
 
-with st.form("p82_layer_form"):
-    st.subheader("2. Time-Stepping & Water Properties")
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
-    dtim = c1.number_input("dt (s)", min_value=1.0, value=86400.0, format="%.1f")
-    nstep = c2.number_input("nstep", min_value=1, value=7200, step=1)
-    theta = c3.number_input("theta", min_value=0.0, max_value=1.0, value=0.50, format="%.2f")
-    gamw = c4.number_input("gamma_w (kN/m3)", min_value=0.1, value=9.81, format="%.2f")
-    npri = c5.number_input("Print every N steps", min_value=1, value=400, step=1)
-    ntime = c6.number_input("Profile step (ntime)", min_value=1, value=740, step=1)
-
-    st.subheader("3. Initial Pore Pressure & Drainage")
-    b1, b2, b3, b4 = st.columns(4)
-    u0 = b1.number_input("Uniform u0 (kPa)", value=100.0, format="%.2f")
-    drainage_mode = b2.selectbox(
+with st.form("p82_gwt_form"):
+    st.subheader("2. Ground Water Table, Surcharge Loading & Drainage")
+    g1, g2, g3, g4 = st.columns(4)
+    gwt_depth = g1.number_input("Ground Water Table depth (m)", min_value=0.0, value=0.0, format="%.2f")
+    surcharge_q = g2.number_input("Surface Surcharge Load q (kPa)", min_value=0.0, value=100.0, format="%.2f")
+    gamw = g3.number_input("Water unit weight gamma_w (kN/m3)", min_value=0.1, value=9.81, format="%.2f")
+    drainage_mode = g4.selectbox(
         "Drainage boundary",
         [
             "Top & Bottom Drained",
@@ -240,17 +327,27 @@ with st.form("p82_layer_form"):
             "Custom fixed nodes",
         ],
     )
-    custom_nodes_txt = b3.text_input("Custom fixed nodes (1-based)", value="1 41")
-    custom_vals_txt = b4.text_input("Custom fixed values (kPa)", value="0.0 0.0")
 
-    nres_input = st.number_input("Monitor node index (1-based)", min_value=1, value=21, step=1)
-    submitted = st.form_submit_button("Run Multi-Layer Consolidation", type="primary")
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    dtim = c1.number_input("dt (s)", min_value=1.0, value=86400.0, format="%.1f")
+    nstep = c2.number_input("nstep", min_value=1, value=7200, step=1)
+    theta = c3.number_input("theta", min_value=0.0, max_value=1.0, value=0.50, format="%.2f")
+    npri = c4.number_input("Print every N steps", min_value=1, value=400, step=1)
+    ntime = c5.number_input("Profile step (ntime)", min_value=1, value=740, step=1)
+    nres_input = c6.number_input("Monitor node (1-based)", min_value=1, value=21, step=1)
+
+    custom_nodes_txt = st.text_input("Custom fixed excess-u nodes (1-based)", value="1 41")
+    custom_vals_txt = st.text_input("Custom fixed excess-u values (kPa)", value="0.0 0.0")
+
+    submitted = st.form_submit_button("Run Consolidation", type="primary")
 
 if submitted:
     try:
         mesh = build_mesh_from_layers(layers_df)
         neq = mesh["nels"] + 1
-        init_press = np.full(neq, float(u0), dtype=float)
+        depths = np.concatenate([[0.0], np.cumsum(mesh["ell"])])
+        u_hydro = compute_hydrostatic_u(depths, float(gwt_depth), float(gamw))
+        init_excess = np.full(neq, float(surcharge_q), dtype=float)
 
         if drainage_mode == "Top & Bottom Drained":
             fixed_nodes = np.array([1, neq], dtype=int)
@@ -286,43 +383,46 @@ if submitted:
             "mv_vals": mesh["mv_vals"],
             "ell": mesh["ell"],
             "etypes": mesh["etypes"],
-            "init_press": init_press,
+            "init_excess": init_excess,
+            "u_hydro": u_hydro,
             "fixed_nodes": fixed_nodes,
             "fixed_values": fixed_values,
         }
 
         res = run_p82_consolidation(params)
 
-        st.subheader("Results Summary")
+        st.subheader("Soil Profile Cross Section & Pore Pressure")
+        fig = plot_soil_profile_cross_section(
+            layers_df=layers_df,
+            gwt_depth=float(gwt_depth),
+            surcharge_q=float(surcharge_q),
+            drainage_mode=drainage_mode,
+            depths=res["depths"],
+            u_hydro=res["u_hydro"],
+            u_excess_init=res["u_excess_init"],
+            u_excess_final=res["u_excess_profile"],
+        )
+        st.pyplot(fig)
+
         last_row = res["history"][-1] if res["history"] else {}
         total_h = float(np.sum(mesh["ell"]))
         total_days = float(nstep) * float(dtim) / 86400.0
         boundary_str = ", ".join(map(str, mesh["boundary_nodes"]))
         summary_lines = [
-            f"Total depth: {total_h:.3f} m | Elements: {mesh['nels']} | Nodes (neq): {neq} | Layer boundary nodes: [{boundary_str}]",
+            f"Total depth: {total_h:.3f} m | GWT: {float(gwt_depth):.2f} m | Surcharge q: {float(surcharge_q):.2f} kPa | Boundary nodes: [{boundary_str}]",
             f"Total time: {total_days:.1f} days ({float(nstep) * float(dtim):.4e} s) | dt={float(dtim):.1f} s | theta={float(theta):.2f}",
             f"Initial area (a0): {res['a0']:.4f} | Initial settlement ref (sc): {res['sc']:.6f} m",
             f"Final step: {last_row.get('step', 0)} | U_av={last_row.get('U_av', 0.0)} | U_av_s={last_row.get('U_av_s', 0.0)} | settlement={last_row.get('settlement_m', 0.0)} m",
         ]
         st.text("\n".join(summary_lines))
 
+        st.subheader("Time-Stepping Summary")
         st.dataframe(res["history"], use_container_width=True)
-
-        fig, ax = plt.subplots(figsize=(7.5, 4.4))
-        ax.plot(res["press_final"], res["depths"], marker="o", color="#4c78a8")
-        for b_node in mesh["boundary_nodes"][1:-1]:
-            ax.axhline(res["depths"][b_node - 1], color="#888888", linestyle=":", linewidth=0.9)
-        ax.invert_yaxis()
-        ax.set_xlabel("Excess Pore Pressure (kPa)")
-        ax.set_ylabel("Depth (m)")
-        ax.set_title(f"Depth vs Pore Pressure (step={min(int(ntime), int(nstep))}, time={res['time_final']:.4e} s)")
-        ax.grid(True, linestyle="--", alpha=0.4)
-        st.pyplot(fig)
 
         buf = io.StringIO()
         buf.write("\n".join(summary_lines) + "\n")
         buf.write(pd.DataFrame(res["history"]).to_csv(index=False))
-        st.download_button("Download Results (.csv)", data=buf.getvalue(), file_name="p82_multilayer_results.csv", mime="text/csv")
+        st.download_button("Download Results (.csv)", data=buf.getvalue(), file_name="p82_gwt_results.csv", mime="text/csv")
 
     except Exception as exc:
         st.error(str(exc))
