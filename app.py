@@ -500,7 +500,7 @@ def run_simulation(params: dict):
     lift1_uy_range = (0.0, 0.0)
     last_loads = np.zeros(neq + 1, dtype=float)
     plastic_gp_total = 0
-    max_f_seen = -1e9
+    max_f_seen = None
     runaway_aborted = False
 
     lifts = params["lifts"]
@@ -610,7 +610,8 @@ def run_simulation(params: dict):
             oldis = np.zeros(neq + 1, dtype=float)
             bdylds = np.zeros(neq + 1, dtype=float)
             evpt = np.zeros((4, 4, nels), dtype=float)
-            inc_stress = tensor.copy()
+            stress_inc_base = tensor.copy()
+            trial_stress = stress_inc_base.copy()
             prev_diff = None
             stagnant_iters = 0
 
@@ -638,7 +639,6 @@ def run_simulation(params: dict):
 
                 oldis = loads.copy()
                 bdylds[:] = 0.0
-                inc_stress = tensor.copy()
                 inc_plastic_gp = 0
 
                 if use_plastic:
@@ -662,8 +662,11 @@ def run_simulation(params: dict):
 
                         for gp, (_, _, det, _, bee) in enumerate(gps):
                             eps_el = bee @ eld - evpt[:, gp, iel]
-                            sigma_el = dee @ eps_el
-                            stress = tensor[:, gp, iel] if ii == 1 else (tensor[:, gp, iel] + sigma_el)
+                            base_s = stress_inc_base[:, gp, iel] if ii > 1 else np.zeros(4, dtype=float)
+                            stress = base_s + (dee @ eps_el)
+                            if ii == 1 and etypes[iel] == 1:
+                                stress = tensor[:, gp, iel] + (dee @ eps_el)
+
                             stress = np.nan_to_num(stress, nan=0.0, posinf=0.0, neginf=0.0)
                             sigm, dsbar, lode_theta = invar(stress)
                             f = mocouf(phi, c, sigm, dsbar, lode_theta)
@@ -672,20 +675,20 @@ def run_simulation(params: dict):
                             tau_2d = 0.5 * abs(float(stress[0]) - float(stress[1]))
                             c_floor = max(0.25, c)
                             f_eff = max(f, tau_eq - c_floor, tau_2d - c_floor)
-                            max_f_seen = max(max_f_seen, min(f_eff, 1e6))
+                            max_f_seen = f_eff if max_f_seen is None else max(max_f_seen, f_eff)
 
                             if f_eff > 0.0 and not converged and iters < limit:
                                 inc_plastic_gp += 1
                                 dq1, dq2, dq3 = mocouq(psi, dsbar, lode_theta)
                                 m1, m2, m3 = formm(stress)
-                                flow = min(f_eff, 10.0) * (m1 * dq1 + m2 * dq2 + m3 * dq3)
-                                evp = np.clip((flow @ stress) * dt, -5e-4, 5e-4)
+                                flow = min(f_eff, 50.0) * (m1 * dq1 + m2 * dq2 + m3 * dq3)
+                                evp = (flow @ stress) * dt
                                 evpt[:, gp, iel] += evp
                                 devp = dee @ evp
-                                bload += (devp @ bee) * det * wts[gp]
+                                bload += (bee.T @ devp) * det * wts[gp]
                                 stress = stress - devp
 
-                            inc_stress[:, gp, iel] = np.nan_to_num(stress, nan=0.0, posinf=0.0, neginf=0.0)
+                            trial_stress[:, gp, iel] = stress
 
                         for r in range(16):
                             gr = g[r]
@@ -696,7 +699,8 @@ def run_simulation(params: dict):
                     if inc_plastic_gp > 0 and iters < min(limit, 25) and stagnant_iters < 8:
                         converged = False
 
-                if not np.all(np.isfinite(inc_stress)) or float(np.max(np.abs(inc_stress))) >= 1e6:
+                active_trial = trial_stress[:, :, active_els]
+                if not np.all(np.isfinite(active_trial)) or float(np.max(np.abs(active_trial))) >= 1e6:
                     runaway_aborted = True
                     converged_all = False
                     break
@@ -715,7 +719,7 @@ def run_simulation(params: dict):
                             for gp, (_, _, _, _, bee) in enumerate(gps):
                                 tensor[:, gp, iel] += dee @ (bee @ eld)
                     else:
-                        tensor[:, :, active_els] = inc_stress[:, :, active_els]
+                        tensor[:, :, active_els] = trial_stress[:, :, active_els]
                     break
 
             lift_iters_total += iters
@@ -944,9 +948,10 @@ if submitted:
         else:
             fail_msg = f"Non-converged starting at Lift {res['first_failed_lift']}"
 
+        max_f_str = "N/A (elastic)" if res["max_f_seen"] is None else f"{res['max_f_seen']:.4f}"
         summary_text = "\n".join([
             f"Mode: {'Viscoplastic' if use_plastic else 'Elastic Stage Check'} | SRF={float(srf):.2f} | Status: {fail_msg}",
-            f"Effective c_f / phi_f: {eff_params['c_f']:.2f} kPa / {eff_params['phi_f']:.2f} deg | plastic_gp={res['plastic_gp_total']} | max_f={res['max_f_seen']:.4f}",
+            f"Effective c_f / phi_f: {eff_params['c_f']:.2f} kPa / {eff_params['phi_f']:.2f} deg | plastic_gp={res['plastic_gp_total']} | max_f={max_f_str}",
             f"Total active elements: {res['g_num'].shape[1]} (negative det(J) elements: {len(res['neg_det_indices'])} [{neg_info}])",
             f"Min raw Jacobian det(J): {res['min_det_raw']:.6e}",
             f"Lift 1 uy range (min / max): {res['lift1_uy_range'][0]:.6e} / {res['lift1_uy_range'][1]:.6e}",
