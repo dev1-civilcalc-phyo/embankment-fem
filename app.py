@@ -2,10 +2,10 @@ import io
 import math
 import numpy as np
 import streamlit as st
-from scipy.sparse import eye, lil_matrix
+from scipy.sparse import csr_matrix, eye, lil_matrix
 from scipy.sparse.linalg import spsolve
 
-st.set_page_config(page_title="Program 6.9 - Embankment FEM", layout="wide")
+st.set_page_config(page_title="Program 6.9 - Embankment FEM (Elastic Check)", layout="wide")
 
 
 def deemat(e: float, v: float) -> np.ndarray:
@@ -135,7 +135,7 @@ def parse_float_list(text: str, expected_len: int, label: str) -> np.ndarray:
     return np.array(vals, dtype=float)
 
 
-def solve_sparse_safe(k_csr, rhs: np.ndarray) -> np.ndarray:
+def solve_sparse_safe(k_csr: csr_matrix, rhs: np.ndarray) -> np.ndarray:
     try:
         sol = spsolve(k_csr, rhs)
         if np.all(np.isfinite(sol)):
@@ -267,6 +267,8 @@ def run_simulation(params: dict):
     limit = max(1, params["limit"])
     tol = max(1e-12, params["tol"])
     dt_scale = float(params["dt_scale"])
+    include_lift1_disp = bool(params.get("include_lift1_disp", True))
+    use_plastic = bool(params["use_plastic"])
 
     el_data = []
     for iel in range(nels):
@@ -280,11 +282,14 @@ def run_simulation(params: dict):
             gc = fun @ coord
             der = shape_der_q8(xi, eta)
             jac = der @ coord
-            det = max(1e-6, abs(float(np.linalg.det(jac))))
+            det_raw = float(np.linalg.det(jac))
+            det = max(1e-6, abs(det_raw))
             deriv = np.linalg.solve(jac + 1e-12 * np.eye(2), der)
             bee = beemat_q8(deriv)
-            gps.append((fun, gc, det, bee))
+            gps.append((fun, gc, det, det_raw, bee))
         el_data.append((nodes, coord, g, gps))
+
+    min_det_raw = min(gp[3] for _, _, _, gps in el_data for gp in gps)
 
     for ii in range(1, lifts + 1):
         active_mask = el_lifts <= ii
@@ -311,7 +316,7 @@ def run_simulation(params: dict):
             km = np.zeros((16, 16), dtype=float)
             eld = np.zeros(16, dtype=float)
 
-            for gp, (fun, gc, det, bee) in enumerate(gps):
+            for gp, (fun, gc, det, _, bee) in enumerate(gps):
                 if ii == 1 and etypes[iel] == 1:
                     syy0 = -1.0 * max(0.0, f_top_y - gc[1]) * params["gama_f"]
                     sxx0 = params["k0"] * syy0
@@ -331,9 +336,12 @@ def run_simulation(params: dict):
                         k_mat[gr - 1, gc_idx - 1] += km[r, c_idx]
 
         k_csr = k_mat.tocsr()
+        sym_err = float(np.max(np.abs((k_csr - k_csr.T).data))) if k_csr.nnz > 0 else 0.0
         gravlo_inc = gravlo / incs
         lift_iters_total = 0
         converged_all = True
+        max_res_rel = 0.0
+        lift_disp_delta = 0.0
 
         for _ in range(incs):
             iters = 0
@@ -344,20 +352,25 @@ def run_simulation(params: dict):
 
             while True:
                 iters += 1
+                rhs = (gravlo_inc + bdylds)[1:]
                 loads = np.zeros(neq + 1, dtype=float)
-                loads[1:] = solve_sparse_safe(k_csr, (gravlo_inc + bdylds)[1:])
+                loads[1:] = solve_sparse_safe(k_csr, rhs)
+
+                res = k_csr @ loads[1:] - rhs
+                rhs_norm = max(1e-12, float(np.linalg.norm(rhs)))
+                max_res_rel = max(max_res_rel, float(np.linalg.norm(res)) / rhs_norm)
 
                 diff = float(np.max(np.abs(loads[1:] - oldis[1:])))
                 denom = max(1e-9, float(np.max(np.abs(loads[1:]))))
                 converged = (iters > 1) and (diff / denom <= tol)
-                if not params["use_plastic"]:
+                if not use_plastic:
                     converged = True
 
                 oldis = loads.copy()
                 bdylds[:] = 0.0
                 inc_stress = tensor.copy()
 
-                if params["use_plastic"] and not converged and iters < limit:
+                if use_plastic and not converged and iters < limit:
                     for iel in active_els:
                         if etypes[iel] == 1:
                             phi, c, e, v, psi = (
@@ -376,7 +389,7 @@ def run_simulation(params: dict):
                         eld = loads[g]
                         bload = np.zeros(16, dtype=float)
 
-                        for gp, (_, _, det, bee) in enumerate(gps):
+                        for gp, (_, _, det, _, bee) in enumerate(gps):
                             eps_el = bee @ eld - evpt[:, gp, iel]
                             sigma_inc = dee @ eps_el
                             stress = tensor[:, gp, iel] if ii == 1 else (tensor[:, gp, iel] + sigma_inc)
@@ -403,14 +416,26 @@ def run_simulation(params: dict):
                 if converged or iters >= limit:
                     if not converged:
                         converged_all = False
-                    if ii != 1:
+                    if not use_plastic:
+                        # Elastic check: accumulate incremental elastic stress on active elements
+                        for iel in active_els:
+                            e_val, v_val = (
+                                (params["e_f"], params["v_f"]) if etypes[iel] == 1 else (params["e_e"], params["v_e"])
+                            )
+                            dee = deemat(e_val, v_val)
+                            _, _, g, gps = el_data[iel]
+                            eld = loads[g]
+                            for gp, (_, _, _, _, bee) in enumerate(gps):
+                                tensor[:, gp, iel] += dee @ (bee @ eld)
+                    elif ii != 1:
                         tensor[:, :, active_els] = inc_stress[:, :, active_els]
                     break
 
             lift_iters_total += iters
             last_loads = loads.copy()
-            if ii != 1:
+            if ii != 1 or include_lift1_disp:
                 totd += loads
+                lift_disp_delta += float(np.max(np.abs(loads[1:]))) if neq > 0 else 0.0
 
         history.append({
             "lift": ii,
@@ -418,6 +443,9 @@ def run_simulation(params: dict):
             "added": newele,
             "neq": neq,
             "iters_total": lift_iters_total,
+            "sym_err": sym_err,
+            "rel_res": max_res_rel,
+            "lift_disp_delta": lift_disp_delta,
             "max_inc_disp": float(np.max(np.abs(last_loads[1:]))) if neq > 0 else 0.0,
             "converged": bool(converged_all),
         })
@@ -439,13 +467,17 @@ def run_simulation(params: dict):
         "totd": totd,
         "disp_xy": disp_xy,
         "history": history,
+        "min_det_raw": min_det_raw,
         "max_totd": float(np.max(np.abs(totd))),
+        "min_uy": float(np.min(disp_xy[1, :])),
+        "max_uy": float(np.max(disp_xy[1, :])),
         "min_syy": float(np.min(tensor[1, :, :])),
+        "max_syy": float(np.max(tensor[1, :, :])),
     }
 
 
-st.title("Program 6.9 — Embankment FEM (Pure Python / Streamlit)")
-st.write("UI form inputs ဖြင့်သာ တိုက်ရိုက် run သော Mohr-Coulomb layered embankment solver (no .dat file, no Fortran).")
+st.title("Program 6.9 — Embankment FEM (Elastic Stage Check)")
+st.write("Elastic stage check အတွက် `use_plastic` ကို default OFF ထားပြီး K-matrix symmetry, residual, Lift 1 displacement နှင့် stress sign များကို စစ်ဆေးနိုင်ပါတယ်။")
 
 with st.form("p69_form"):
     st.subheader("1. Mesh & Solver Controls")
@@ -457,7 +489,7 @@ with st.form("p69_form"):
 
     c5, c6, c7, c8, c9, c10 = st.columns(6)
     lifts = c5.number_input("lifts", min_value=1, max_value=10, value=5, step=1)
-    incs = c6.number_input("incs", min_value=1, value=3, step=1)
+    incs = c6.number_input("incs", min_value=1, value=1, step=1)
     limit = c7.number_input("limit (max iters)", min_value=1, value=500, step=10)
     tol = c8.number_input("tol", min_value=1e-7, max_value=1e-1, value=1e-3, format="%.6f")
     k0 = c9.number_input("k0", value=1.0, format="%.4f")
@@ -466,7 +498,7 @@ with st.form("p69_form"):
     st.subheader("2. Foundation Material (Mohr-Coulomb)")
     f1, f2, f3, f4, f5, f6 = st.columns(6)
     e_f = f1.number_input("E_f", value=1.0e5, format="%.1f")
-    v_f = f2.number_input("v_f", min_value=0.0, max_value=0.49, value=0.49, format="%.3f")
+    v_f = f2.number_input("v_f", min_value=0.0, max_value=0.49, value=0.30, format="%.3f")
     c_f = f3.number_input("c_f", min_value=0.0, value=14.0, format="%.2f")
     phi_f = f4.number_input("phi_f (deg)", min_value=0.0, value=0.0, format="%.2f")
     psi_f = f5.number_input("psi_f (deg)", min_value=0.0, value=0.0, format="%.2f")
@@ -475,7 +507,7 @@ with st.form("p69_form"):
     st.subheader("3. Embankment Material (Mohr-Coulomb)")
     m1, m2, m3, m4, m5, m6 = st.columns(6)
     e_e = m1.number_input("E_e", value=1.0e5, format="%.1f")
-    v_e = m2.number_input("v_e", min_value=0.0, max_value=0.49, value=0.49, format="%.3f")
+    v_e = m2.number_input("v_e", min_value=0.0, max_value=0.49, value=0.30, format="%.3f")
     c_e = m3.number_input("c_e", min_value=0.0, value=14.0, format="%.2f")
     phi_e = m4.number_input("phi_e (deg)", min_value=0.0, value=0.0, format="%.2f")
     psi_e = m5.number_input("psi_e (deg)", min_value=0.0, value=0.0, format="%.2f")
@@ -493,13 +525,14 @@ with st.form("p69_form"):
     )
     edepth_txt = st.text_input("edepth (enye + 1 values)", value="10.0 11.0 12.0 13.0 14.0")
 
-    st.subheader("5. Boundary Conditions & Plot")
-    b1, b2, b3, b4 = st.columns(4)
+    st.subheader("5. Boundary Conditions & Checks")
+    b1, b2, b3, b4, b5 = st.columns(5)
     fix_bottom = b1.checkbox("Fix bottom edge (ux=uy=0)", value=True)
     fix_sides = b2.checkbox("Fix left/right edges (ux=0)", value=True)
-    use_plastic = b3.checkbox("Enable viscoplastic iteration loop", value=True)
-    vec_scale = b4.number_input("Vector arrow scale", min_value=0.1, max_value=5.0, value=1.0, format="%.2f")
-    submitted = st.form_submit_button("Run Simulation", type="primary")
+    use_plastic = b3.checkbox("Enable viscoplastic loop", value=False)
+    include_lift1_disp = b4.checkbox("Include Lift 1 in totd", value=True)
+    vec_scale = b5.number_input("Vector arrow scale", min_value=0.1, max_value=5.0, value=1.0, format="%.2f")
+    submitted = st.form_submit_button("Run Elastic Check", type="primary")
 
 if submitted:
     try:
@@ -533,19 +566,23 @@ if submitted:
             "fix_bottom": bool(fix_bottom),
             "fix_sides": bool(fix_sides),
             "use_plastic": bool(use_plastic),
+            "include_lift1_disp": bool(include_lift1_disp),
         }
 
-        with st.spinner("Running FEM lifts..."):
+        with st.spinner("Running FEM elastic check..."):
             res = run_simulation(params)
 
-        st.subheader("Lift Convergence & Displacement Summary")
+        st.subheader("Lift Convergence & Residual Summary")
         st.dataframe(res["history"], use_container_width=True)
 
         summary_text = "\n".join([
+            f"Mode: {'Viscoplastic' if use_plastic else 'Elastic Stage Check'}",
             f"Total active elements: {res['g_num'].shape[1]}",
             f"Total generated nodes: {res['g_coord'].shape[1]}",
+            f"Min raw Jacobian det(J): {res['min_det_raw']:.6e}",
             f"Max cumulative displacement norm (|totd|): {res['max_totd']:.6e}",
-            f"Min vertical stress syy (Gauss): {res['min_syy']:.4f}",
+            f"uy range (min / max): {res['min_uy']:.6e} / {res['max_uy']:.6e}",
+            f"syy range (min / max, Gauss): {res['min_syy']:.4f} / {res['max_syy']:.4f}",
         ])
         st.text(summary_text)
 
@@ -584,7 +621,7 @@ if submitted:
 
         ax.set_xlabel("x (m)")
         ax.set_ylabel("y (m)")
-        ax.set_title("Generated Q8 Mesh & Normalized Displacement Vectors (Fig. 6.37 / 6.40 style)")
+        ax.set_title("Generated Q8 Mesh & Normalized Displacement Vectors (Elastic Check)")
         ax.set_aspect("equal", adjustable="box")
         st.pyplot(fig)
 
@@ -592,10 +629,11 @@ if submitted:
         for row in res["history"]:
             buf.write(
                 f"Lift {row['lift']}: elements={row['elements']}, added={row['added']}, "
-                f"neq={row['neq']}, iters={row['iters_total']}, max_inc_disp={row['max_inc_disp']:.4e}, "
+                f"neq={row['neq']}, iters={row['iters_total']}, sym_err={row['sym_err']:.2e}, "
+                f"rel_res={row['rel_res']:.2e}, lift_disp_delta={row['lift_disp_delta']:.4e}, "
                 f"converged={row['converged']}\n"
             )
-        st.download_button("Download Results (.res)", data=buf.getvalue(), file_name="embankment.res", mime="text/plain")
+        st.download_button("Download Elastic Check (.res)", data=buf.getvalue(), file_name="elastic_check.res", mime="text/plain")
 
     except Exception as exc:
         st.error(str(exc))
